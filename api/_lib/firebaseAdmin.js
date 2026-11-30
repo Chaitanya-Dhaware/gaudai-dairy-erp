@@ -14,8 +14,10 @@ export function isFirebaseAdminConfigured() {
 export function getFirebaseAdmin() {
   const apps = getApps();
   if (apps.length === 0) {
-    const projectId = process.env.FIREBASE_PROJECT_ID?.trim();
-    const clientEmail = process.env.FIREBASE_CLIENT_EMAIL?.trim();
+    const rawProjectId = process.env.FIREBASE_PROJECT_ID?.trim();
+    const projectId = rawProjectId ? rawProjectId.replace(/^["']|["']$/g, '') : undefined;
+    const rawClientEmail = process.env.FIREBASE_CLIENT_EMAIL?.trim();
+    const clientEmail = rawClientEmail ? rawClientEmail.replace(/^["']|["']$/g, '') : undefined;
     const rawPrivateKey = process.env.FIREBASE_PRIVATE_KEY?.trim();
 
     if (projectId && clientEmail && rawPrivateKey) {
@@ -30,7 +32,8 @@ export function getFirebaseAdmin() {
             projectId,
             clientEmail,
             privateKey: normalizedKey
-          })
+          }),
+          projectId
         });
       } catch (err) {
         console.error('Firebase Admin SDK initialization failed:', err.message);

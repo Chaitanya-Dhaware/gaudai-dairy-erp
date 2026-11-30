@@ -50,11 +50,13 @@ export async function authenticateRequest(req, options = {}, deps = {}) {
   try {
     decodedToken = await adminAuth.verifyIdToken(idToken);
   } catch (err) {
+    console.error('verifyIdToken failed with code:', err?.code, 'message:', err?.message);
     const isExpired = err?.code === 'auth/id-token-expired';
     return {
       error: {
         status: 401,
-        message: isExpired ? 'Authentication token has expired' : 'Invalid authentication token'
+        message: isExpired ? 'Authentication token has expired' : `Invalid authentication token: ${err?.message || ''}`.trim(),
+        code: err?.code || 'auth/invalid-token'
       }
     };
   }

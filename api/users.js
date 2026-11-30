@@ -1,5 +1,5 @@
 import { authenticateRequest } from './_lib/auth.js';
-import { getAdminAuth, getAdminDb } from './_lib/firebaseAdmin.js';
+import { getAdminAuth, getAdminDb, isFirebaseAdminConfigured } from './_lib/firebaseAdmin.js';
 
 const VALID_ROLES = ['staff', 'accountant', 'admin', 'superadmin'];
 const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
@@ -32,8 +32,31 @@ function mapAuthError(err, fallbackMessage) {
  * Serverless User Management Endpoint (Superadmin Only)
  */
 export default async function handler(req, res, deps = {}) {
+  if (req.method === 'GET') {
+    const rawProjectId = process.env.FIREBASE_PROJECT_ID?.trim();
+    const projectId = rawProjectId ? rawProjectId.replace(/^["']|["']$/g, '') : null;
+    let initStatus = 'not-attempted';
+    let initError = null;
+    try {
+      const auth = deps.auth || getAdminAuth();
+      initStatus = auth ? 'ok' : 'null';
+    } catch (e) {
+      initStatus = 'error';
+      initError = e.message;
+    }
+    return res.status(200).json({
+      status: 'ok',
+      configured: isFirebaseAdminConfigured(),
+      projectId,
+      hasEmail: Boolean(process.env.FIREBASE_CLIENT_EMAIL?.trim()),
+      hasKey: Boolean(process.env.FIREBASE_PRIVATE_KEY?.trim()),
+      initStatus,
+      initError
+    });
+  }
+
   if (req.method !== 'POST') {
-    res.setHeader('Allow', 'POST');
+    res.setHeader('Allow', 'POST, GET');
     return res.status(405).json({ success: false, error: 'Method Not Allowed' });
   }
 
