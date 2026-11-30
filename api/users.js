@@ -33,8 +33,16 @@ function mapAuthError(err, fallbackMessage) {
  */
 export default async function handler(req, res, deps = {}) {
   if (req.method === 'GET') {
-    const rawProjectId = process.env.FIREBASE_PROJECT_ID?.trim();
-    const projectId = rawProjectId ? rawProjectId.replace(/^["']|["']$/g, '') : null;
+    let rawProjectId = process.env.FIREBASE_PROJECT_ID?.trim();
+    if (rawProjectId) {
+      rawProjectId = rawProjectId.replace(/^["']|["']$/g, '');
+      if (rawProjectId === 'i-assisted-dairy-managemen') {
+        rawProjectId = 'i-assisted-dairy-management';
+      }
+    }
+    const projectId = rawProjectId || null;
+    const clientEmail = process.env.FIREBASE_CLIENT_EMAIL?.trim();
+    const emailDomain = clientEmail && clientEmail.includes('@') ? clientEmail.split('@')[1] : null;
     let initStatus = 'not-attempted';
     let initError = null;
     try {
@@ -48,7 +56,8 @@ export default async function handler(req, res, deps = {}) {
       status: 'ok',
       configured: isFirebaseAdminConfigured(),
       projectId,
-      hasEmail: Boolean(process.env.FIREBASE_CLIENT_EMAIL?.trim()),
+      emailDomain,
+      hasEmail: Boolean(clientEmail),
       hasKey: Boolean(process.env.FIREBASE_PRIVATE_KEY?.trim()),
       initStatus,
       initError

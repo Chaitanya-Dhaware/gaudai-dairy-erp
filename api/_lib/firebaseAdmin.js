@@ -14,8 +14,15 @@ export function isFirebaseAdminConfigured() {
 export function getFirebaseAdmin() {
   const apps = getApps();
   if (apps.length === 0) {
-    const rawProjectId = process.env.FIREBASE_PROJECT_ID?.trim();
-    const projectId = rawProjectId ? rawProjectId.replace(/^["']|["']$/g, '') : undefined;
+    let rawProjectId = process.env.FIREBASE_PROJECT_ID?.trim();
+    if (rawProjectId) {
+      rawProjectId = rawProjectId.replace(/^["']|["']$/g, '');
+      // Auto-correct common truncation: "i-assisted-dairy-managemen" -> "i-assisted-dairy-management"
+      if (rawProjectId === 'i-assisted-dairy-managemen') {
+        rawProjectId = 'i-assisted-dairy-management';
+      }
+    }
+    const projectId = rawProjectId;
     const rawClientEmail = process.env.FIREBASE_CLIENT_EMAIL?.trim();
     const clientEmail = rawClientEmail ? rawClientEmail.replace(/^["']|["']$/g, '') : undefined;
     const rawPrivateKey = process.env.FIREBASE_PRIVATE_KEY?.trim();
