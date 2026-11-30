@@ -56,6 +56,9 @@ describe('Serverless API Proxy & Security Gateway', () => {
               update: vi.fn(async (updates) => {
                 const current = usersCollection.get(id) || {};
                 usersCollection.set(id, { ...current, ...updates });
+              }),
+              delete: vi.fn(async () => {
+                usersCollection.delete(id);
               })
             }),
             where: vi.fn((field, op, val) => ({
@@ -595,6 +598,109 @@ describe('Serverless API Proxy & Security Gateway', () => {
         email: 'new@gaudai.com',
         disabled: true
       });
+    });
+
+    it('creates user with explicit password and passes it to auth.createUser', async () => {
+      const req = {
+        method: 'POST',
+        headers: { authorization: 'Bearer user_token_sa_1' },
+        body: {
+          action: 'create',
+          email: 'directpass@gaudai.com',
+          name: 'Direct Pass User',
+          role: 'staff',
+          password: 'SecretPassword123'
+        }
+      };
+      const res = createMockRes();
+      await usersHandler(req, res, { auth: mockAuth, db: mockDb });
+
+      expect(res.statusCode).toBe(200);
+      expect(res.body.success).toBe(true);
+      expect(mockAuth.createUser).toHaveBeenCalledWith(expect.objectContaining({
+        email: 'directpass@gaudai.com',
+        displayName: 'Direct Pass User',
+        password: 'SecretPassword123'
+      }));
+    });
+
+    it('updates existing user password through adminAuth.updateUser', async () => {
+      usersCollection.set('staff_pwd_test', {
+        uid: 'staff_pwd_test',
+        name: 'Pwd Staff',
+        email: 'pwd@gaudai.com',
+        role: 'staff',
+        active: true
+      });
+
+      const req = {
+        method: 'POST',
+        headers: { authorization: 'Bearer user_token_sa_1' },
+        body: {
+          action: 'update',
+          uid: 'staff_pwd_test',
+          updates: {
+            password: 'NewSecretPassword999'
+          }
+        }
+      };
+      const res = createMockRes();
+      await usersHandler(req, res, { auth: mockAuth, db: mockDb });
+
+      expect(res.statusCode).toBe(200);
+      expect(res.body.success).toBe(true);
+      expect(mockAuth.updateUser).toHaveBeenCalledWith('staff_pwd_test', expect.objectContaining({
+        password: 'NewSecretPassword999'
+      }));
+    });
+
+    it('blocks user from deleting their own account', async () => {
+      const req = {
+        method: 'POST',
+        headers: { authorization: 'Bearer user_token_sa_1' },
+        body: {
+          action: 'delete',
+          uid: 'sa_1'
+        }
+      };
+      const res = createMockRes();
+      await usersHandler(req, res, { auth: mockAuth, db: mockDb });
+
+      expect(res.statusCode).toBe(400);
+      expect(res.body.error).toContain('Cannot delete your own account');
+    });
+
+    it('successfully deletes user from Firebase Auth and Firestore directory', async () => {
+      usersCollection.set('staff_to_delete', {
+        uid: 'staff_to_delete',
+        name: 'To Delete',
+        email: 'todelete@gaudai.com',
+        role: 'staff',
+        active: true
+      });
+
+      const req = {
+        method: 'POST',
+        headers: { authorization: 'Bearer user_token_sa_1' },
+        body: {
+          action: 'delete',
+          uid: 'staff_to_delete',
+          reason: 'Staff left company'
+        }
+      };
+      const res = createMockRes();
+      await usersHandler(req, res, { auth: mockAuth, db: mockDb });
+
+      expect(res.statusCode).toBe(200);
+      expect(res.body.success).toBe(true);
+      expect(mockAuth.deleteUser).toHaveBeenCalledWith('staff_to_delete');
+      expect(usersCollection.has('staff_to_delete')).toBe(false);
+
+      // Verify audit log
+      const logs = Array.from(auditLogsCollection.values());
+      const deleteLog = logs.find(l => l.action === 'DELETE_USER' && l.recordId === 'staff_to_delete');
+      expect(deleteLog).toBeDefined();
+      expect(deleteLog.reason).toBe('Staff left company');
     });
 
     it('returns 503 with clear diagnostic when Firebase Admin credentials are missing', async () => {

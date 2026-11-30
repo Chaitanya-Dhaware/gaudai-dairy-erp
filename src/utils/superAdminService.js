@@ -67,23 +67,29 @@ export async function loadAllUsers() {
 /**
  * Create a new user via serverless /api/users endpoint.
  * Creates Auth account, Firestore profile, and server audit log.
- * Returns resetLink for initial credential setup.
+ * Accepts optional password; if omitted, generates resetLink for initial credential setup.
  */
-export async function createUser({ email, name, role }) {
+export async function createUser({ email, name, role, password }) {
   try {
     const normalizedEmail = email.trim().toLowerCase();
-    const res = await callUsersApi('create', { email: normalizedEmail, name: name.trim(), role });
+    const payload = { email: normalizedEmail, name: name.trim(), role };
+    if (password && password.trim()) {
+      payload.password = password.trim();
+    }
+    const res = await callUsersApi('create', payload);
     if (!res.success) {
       return { success: false, error: res.error || 'Failed to create user' };
     }
 
-    // Trigger Firebase password setup/reset email delivery
+    // Trigger Firebase password setup/reset email delivery if no direct password set
     let emailSent = false;
-    try {
-      await sendPasswordResetEmail(auth, normalizedEmail);
-      emailSent = true;
-    } catch (mailErr) {
-      console.warn('Password setup email delivery warning:', mailErr?.code || mailErr?.message);
+    if (!password || !password.trim()) {
+      try {
+        await sendPasswordResetEmail(auth, normalizedEmail);
+        emailSent = true;
+      } catch (mailErr) {
+        console.warn('Password setup email delivery warning:', mailErr?.code || mailErr?.message);
+      }
     }
 
     return { success: true, data: res.data, resetLink: res.resetLink, emailSent };
@@ -106,6 +112,22 @@ export async function updateUser(uid, updates) {
     return { success: true, data: res.data };
   } catch (err) {
     console.error('updateUser error:', err);
+    return { success: false, error: err.message };
+  }
+}
+
+/**
+ * Permanently delete a user from both Firebase Auth and Firestore directory.
+ */
+export async function deleteUser(uid, reason = '') {
+  try {
+    const res = await callUsersApi('delete', { uid, reason });
+    if (!res.success) {
+      return { success: false, error: res.error || 'Failed to delete user' };
+    }
+    return { success: true };
+  } catch (err) {
+    console.error('deleteUser error:', err);
     return { success: false, error: err.message };
   }
 }

@@ -100,7 +100,7 @@ export default async function handler(req, res, deps = {}) {
 
     // ─── ACTION: CREATE USER ──────────────────────────────────────────
     if (action === 'create') {
-      const { email, name, role } = body;
+      const { email, name, role, password } = body;
 
       if (!email || typeof email !== 'string' || !EMAIL_REGEX.test(email.trim())) {
         return res.status(400).json({ success: false, error: 'Invalid email address.' });
@@ -114,6 +114,11 @@ export default async function handler(req, res, deps = {}) {
           error: `Invalid role. Must be one of: ${VALID_ROLES.join(', ')}`
         });
       }
+      if (password !== undefined && password !== null && password !== '') {
+        if (typeof password !== 'string' || password.trim().length < 6) {
+          return res.status(400).json({ success: false, error: 'Password must be at least 6 characters.' });
+        }
+      }
 
       const normalizedEmail = email.trim().toLowerCase();
       const trimmedName = name.trim();
@@ -121,10 +126,14 @@ export default async function handler(req, res, deps = {}) {
       // 1. Create user in Firebase Authentication
       let userRecord;
       try {
-        userRecord = await adminAuth.createUser({
+        const createPayload = {
           email: normalizedEmail,
           displayName: trimmedName
-        });
+        };
+        if (password && typeof password === 'string' && password.trim().length >= 6) {
+          createPayload.password = password.trim();
+        }
+        userRecord = await adminAuth.createUser(createPayload);
       } catch (err) {
         console.error('Create user Auth error:', err.code || 'unknown', err.message);
         const mapped = mapAuthError(err, 'Failed to create user in authentication service.');
@@ -133,16 +142,18 @@ export default async function handler(req, res, deps = {}) {
 
       const uid = userRecord.uid;
 
-      // 2. Generate password reset link for initial credential setup.
+      // 2. Generate password reset link for initial credential setup (if no password provided).
       // SECURITY CONTRACT:
       // - resetLink is returned ONLY in the HTTPS response body to the authenticated Superadmin caller.
       // - It is NEVER logged in console/server logs.
       // - It is NEVER stored in Firestore (neither in users/{uid} nor audit_logs).
       let resetLink = null;
-      try {
-        resetLink = await adminAuth.generatePasswordResetLink(normalizedEmail);
-      } catch (err) {
-        console.warn('Password reset link generation warning:', err.code || err.message);
+      if (!password || !password.trim()) {
+        try {
+          resetLink = await adminAuth.generatePasswordResetLink(normalizedEmail);
+        } catch (err) {
+          console.warn('Password reset link generation warning:', err.code || err.message);
+        }
       }
 
       // 3. Save profile to Cloud Firestore (rollback Auth user if DB fails)
@@ -282,6 +293,12 @@ export default async function handler(req, res, deps = {}) {
         safeUpdates.active = updates.active;
         authUpdates.disabled = !updates.active;
       }
+      if (updates.password !== undefined && updates.password !== null && updates.password !== '') {
+        if (typeof updates.password !== 'string' || updates.password.trim().length < 6) {
+          return res.status(400).json({ success: false, error: 'Password must be at least 6 characters.' });
+        }
+        authUpdates.password = updates.password.trim();
+      }
 
       safeUpdates.updated_at = new Date().toISOString();
       safeUpdates.updated_by = caller.uid;
@@ -324,6 +341,92 @@ export default async function handler(req, res, deps = {}) {
       }
 
       return res.status(200).json({ success: true, data: { ...before, ...safeUpdates } });
+    }
+
+    // ─── ACTION: DELETE USER ──────────────────────────────────────────
+    if (action === 'delete') {
+      const { uid, reason } = body;
+
+      if (!uid || typeof uid !== 'string') {
+        return res.status(400).json({ success: false, error: 'Target user UID is required.' });
+      }
+
+      // Guard: Cannot delete yourself
+      if (uid === caller.uid) {
+        return res.status(400).json({ success: false, error: 'Cannot delete your own account.' });
+      }
+
+      const userRef = adminDb.collection('users').doc(uid);
+      let userDoc;
+      try {
+        userDoc = await userRef.get();
+      } catch (dbErr) {
+        console.error('Delete user Firestore read error:', dbErr.code || 'unknown', dbErr.message);
+        return res.status(503).json({ success: false, error: 'Database read failed.' });
+      }
+
+      if (!userDoc.exists) {
+        return res.status(404).json({ success: false, error: 'Target user not found.' });
+      }
+
+      const before = userDoc.data();
+
+      // Guard: Prevent deleting the last active superadmin
+      if (before.role === 'superadmin') {
+        const activeSuperadminsSnap = await adminDb
+          .collection('users')
+          .where('role', '==', 'superadmin')
+          .where('active', '==', true)
+          .get();
+
+        const activeSuperadmins = activeSuperadminsSnap.docs.filter(d => d.id !== uid && d.data().active !== false);
+        if (activeSuperadmins.length === 0) {
+          return res.status(400).json({
+            success: false,
+            error: 'Cannot delete the last active Super Admin.'
+          });
+        }
+      }
+
+      // 1. Delete user from Firebase Authentication
+      if (typeof adminAuth.deleteUser === 'function') {
+        try {
+          await adminAuth.deleteUser(uid);
+        } catch (authErr) {
+          // If user already doesn't exist in Auth, continue to clean up Firestore
+          if (authErr?.code !== 'auth/user-not-found') {
+            console.error('Delete user Auth error:', authErr.code || 'unknown', authErr.message);
+            const mapped = mapAuthError(authErr, 'Failed to delete user in authentication service.');
+            return res.status(mapped.status).json({ success: false, error: mapped.message });
+          }
+        }
+      }
+
+      // 2. Delete document from Firestore users collection
+      try {
+        await userRef.delete();
+
+        // 3. Record audit log
+        const logId = genLogId();
+        await adminDb.collection('audit_logs').doc(logId).set({
+          log_id: logId,
+          userId: caller.uid,
+          actor: caller.uid,
+          actorRole: caller.role,
+          action: 'DELETE_USER',
+          module: 'users',
+          recordId: uid,
+          before,
+          after: null,
+          reason: reason || 'Super Admin deleted user',
+          timestamp: new Date().toISOString()
+        });
+      } catch (dbErr) {
+        console.error('Delete user Firestore error:', dbErr.code || 'unknown', dbErr.message);
+        return res.status(503).json({ success: false, error: 'Database deletion failed.' });
+      }
+
+      return res.status(200).json({ success: true, message: 'User deleted successfully.' });
     }
 
     // ─── ACTION: LIST USERS ───────────────────────────────────────────

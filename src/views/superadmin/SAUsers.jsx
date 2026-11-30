@@ -3,12 +3,12 @@
  */
 import { useState, useEffect } from 'react';
 import { useAppStore } from '../../store/appStore';
-import { loadAllUsers, createUser, updateUser, resetUserPassword } from '../../utils/superAdminService';
+import { loadAllUsers, createUser, updateUser, resetUserPassword, deleteUser } from '../../utils/superAdminService';
 import {
   ConfirmDialog, DataTable, RecordDrawer, SearchBar,
   StatusBadge, SASectionHeader, FormField, Input, Select, exportToCSV
 } from '../../components/superadmin/SAComponents';
-import { Plus, RefreshCw, Download, Mail, ShieldCheck, Edit2, KeyRound, Ban, UserCheck } from 'lucide-react';
+import { Plus, RefreshCw, Download, Mail, ShieldCheck, Edit2, KeyRound, Ban, UserCheck, Trash2 } from 'lucide-react';
 import { toast } from 'react-hot-toast';
 
 const ROLES = ['superadmin', 'admin', 'accountant', 'staff'];
@@ -24,7 +24,7 @@ export default function SAUsers() {
   const [busy, setBusy] = useState(false);
 
   // Form state
-  const [form, setForm] = useState({ name: '', email: '', role: 'staff', active: true });
+  const [form, setForm] = useState({ name: '', email: '', role: 'staff', active: true, password: '' });
   const [formErrors, setFormErrors] = useState({});
 
   const load = async () => {
@@ -43,14 +43,14 @@ export default function SAUsers() {
 
   const openCreate = () => {
     setEditing(null);
-    setForm({ name: '', email: '', role: 'staff', active: true });
+    setForm({ name: '', email: '', role: 'staff', active: true, password: '' });
     setFormErrors({});
     setDrawerOpen(true);
   };
 
   const openEdit = (u) => {
     setEditing(u);
-    setForm({ name: u.name || '', email: u.email || '', role: u.role || 'staff', active: u.active !== false });
+    setForm({ name: u.name || '', email: u.email || '', role: u.role || 'staff', active: u.active !== false, password: '' });
     setFormErrors({});
     setDrawerOpen(true);
   };
@@ -61,6 +61,9 @@ export default function SAUsers() {
     if (!form.email.trim()) errs.email = 'Email is required';
     else if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(form.email)) errs.email = 'Invalid email format';
     if (!form.role) errs.role = 'Role is required';
+    if (form.password && form.password.trim().length < 6) {
+      errs.password = 'Password must be at least 6 characters';
+    }
     setFormErrors(errs);
     return Object.keys(errs).length === 0;
   };
@@ -71,23 +74,43 @@ export default function SAUsers() {
     try {
       let res;
       if (editing) {
+        const updates = {
+          name: form.name.trim(),
+          email: form.email.trim().toLowerCase(),
+          role: form.role,
+          active: form.active
+        };
+        if (form.password && form.password.trim()) {
+          updates.password = form.password.trim();
+        }
         res = await updateUser(
           editing.id || editing.uid,
-          { name: form.name.trim(), email: form.email.trim().toLowerCase(), role: form.role, active: form.active },
+          updates,
           currentUser.uid,
           currentUser.role
         );
       } else {
-        res = await createUser({ email: form.email.trim().toLowerCase(), name: form.name.trim(), role: form.role }, currentUser.uid, currentUser.role);
+        res = await createUser(
+          {
+            email: form.email.trim().toLowerCase(),
+            name: form.name.trim(),
+            role: form.role,
+            password: form.password && form.password.trim() ? form.password.trim() : undefined
+          },
+          currentUser.uid,
+          currentUser.role
+        );
       }
       if (res.success) {
         if (editing) {
-          toast.success('User updated!');
+          toast.success(form.password && form.password.trim() ? 'User and password updated!' : 'User updated!');
         } else {
           toast.success(
-            res.emailSent
-              ? `User created! Password setup email sent to ${form.email.trim().toLowerCase()}.`
-              : 'User created!'
+            form.password && form.password.trim()
+              ? 'User created with password!'
+              : (res.emailSent
+                  ? `User created! Password setup email sent to ${form.email.trim().toLowerCase()}.`
+                  : 'User created!')
           );
         }
         if (res.resetLink) {
@@ -138,6 +161,32 @@ export default function SAUsers() {
     setBusy(false);
   };
 
+  const handleDelete = (u) => {
+    const targetUid = u.id || u.uid;
+    if (targetUid === currentUser.uid) {
+      toast.error('You cannot delete your own account.');
+      return;
+    }
+
+    setConfirm({
+      title: `Delete User: ${u.name}`,
+      message: `Are you sure you want to permanently delete ${u.name} (${u.email})? This deletes both their Firebase Authentication login and Firestore user profile. This action is irreversible.`,
+      danger: true,
+      confirmText: 'Delete Permanently',
+      requireReason: true,
+      action: async (reason) => {
+        const res = await deleteUser(targetUid, reason);
+        if (res.success) {
+          toast.success('User deleted permanently!');
+          load();
+        } else {
+          toast.error(res.error || 'Failed to delete user');
+        }
+        setConfirm(null);
+      }
+    });
+  };
+
   const columns = [
     { key: 'name', label: 'Name' },
     { key: 'email', label: 'Email' },
@@ -160,6 +209,14 @@ export default function SAUsers() {
             title={row.active === false ? 'Reactivate' : 'Deactivate'}
           >
             {row.active === false ? <UserCheck className="w-3.5 h-3.5" /> : <Ban className="w-3.5 h-3.5" />}
+          </button>
+          <button
+            onClick={() => handleDelete(row)}
+            disabled={(row.id || row.uid) === currentUser.uid}
+            className="p-1.5 rounded-lg hover:bg-danger/10 hover:text-danger transition-all disabled:opacity-30 disabled:cursor-not-allowed"
+            title={(row.id || row.uid) === currentUser.uid ? "Cannot delete yourself" : "Delete User Permanently"}
+          >
+            <Trash2 className="w-3.5 h-3.5 text-danger" />
           </button>
         </div>
       )
@@ -227,6 +284,22 @@ export default function SAUsers() {
             <Select value={form.role} onChange={e => setForm(f => ({ ...f, role: e.target.value }))}>
               {ROLES.map(r => <option key={r} value={r}>{r.charAt(0).toUpperCase() + r.slice(1)}</option>)}
             </Select>
+          </FormField>
+          <FormField
+            label={editing ? "Change Password (optional)" : "Password (optional)"}
+            error={formErrors.password}
+          >
+            <Input
+              type="password"
+              value={form.password}
+              onChange={e => setForm(f => ({ ...f, password: e.target.value }))}
+              placeholder={editing ? "Leave blank to keep existing password" : "Min. 6 chars (or leave blank for email setup)"}
+            />
+            <p className="text-micro text-textSecondary mt-1">
+              {editing
+                ? "Leave empty to keep current password. Enter 6+ characters to update password immediately."
+                : "Enter a password (min 6 chars) to set initial credentials directly, or leave blank to send a reset link."}
+            </p>
           </FormField>
           {editing && (
             <FormField label="Account Status">
