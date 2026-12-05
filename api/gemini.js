@@ -25,6 +25,11 @@ export const ALLOWED_GEMINI_MODELS = new Set([
 // models retired by Google will be rejected by the API.
 export const DEFAULT_GEMINI_MODEL = 'gemini-3.8-flash';
 
+function redactSecret(text, secret) {
+  if (!text || typeof text !== 'string') return '';
+  return secret ? text.split(secret).join('[REDACTED]') : text;
+}
+
 // In-memory sliding rate limiter per user UID (fallback)
 const rateLimitMap = new Map();
 
@@ -94,8 +99,103 @@ export function resetRateLimits() {
  * Serverless Gemini AI Proxy Handler
  */
 export default async function handler(req, res, deps = {}) {
+  if (req.method === 'GET') {
+    const geminiApiKey = process.env.GEMINI_API_KEY?.trim();
+    const configuredModel = process.env.GEMINI_MODEL?.trim() || DEFAULT_GEMINI_MODEL;
+    const isAllowedModel = ALLOWED_GEMINI_MODELS.has(configuredModel);
+
+    if (!geminiApiKey) {
+      return res.status(200).json({
+        status: 'misconfigured',
+        hasApiKey: false,
+        configuredModel,
+        isAllowedModel,
+        error: 'GEMINI_API_KEY is missing from server environment.'
+      });
+    }
+
+    const fetchImpl = deps.fetch || fetch;
+    const probeResult = {
+      status: 'ok',
+      hasApiKey: true,
+      configuredModel,
+      isAllowedModel,
+      keyValid: false,
+      modelFound: false,
+      availableFlashModels: [],
+      upstreamStatus: null,
+      upstreamError: null
+    };
+
+    try {
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), 10000);
+      const listRes = await fetchImpl(
+        `https://generativelanguage.googleapis.com/v1beta/models?key=${geminiApiKey}&pageSize=50`,
+        { method: 'GET', signal: controller.signal }
+      );
+      clearTimeout(timeout);
+
+      probeResult.upstreamStatus = listRes.status;
+      if (!listRes.ok) {
+        const errBody = await listRes.json().catch(() => ({}));
+        probeResult.status = 'error';
+        probeResult.upstreamError = redactSecret(
+          errBody?.error?.message || listRes.statusText || `HTTP ${listRes.status}`,
+          geminiApiKey
+        );
+        return res.status(200).json(probeResult);
+      }
+
+      const listData = await listRes.json();
+      const modelNames = (listData.models || []).map(m => (m.name || '').replace(/^models\//, ''));
+      probeResult.keyValid = true;
+      probeResult.availableFlashModels = modelNames.filter(n => n.includes('flash')).slice(0, 15);
+      probeResult.modelFound = modelNames.includes(configuredModel);
+
+      if (!probeResult.modelFound) {
+        probeResult.status = 'model_not_found';
+      }
+
+      // Optional live generateContent probe when ?probe=1
+      if (req.query?.probe === '1') {
+        const genCtrl = new AbortController();
+        const genTimeout = setTimeout(() => genCtrl.abort(), 12000);
+        const genRes = await fetchImpl(
+          `https://generativelanguage.googleapis.com/v1beta/models/${configuredModel}:generateContent?key=${geminiApiKey}`,
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              contents: [{ parts: [{ text: 'Say OK' }] }],
+              generationConfig: { maxOutputTokens: 16 }
+            }),
+            signal: genCtrl.signal
+          }
+        );
+        clearTimeout(genTimeout);
+        probeResult.generateStatus = genRes.status;
+        if (!genRes.ok) {
+          const genErr = await genRes.json().catch(() => ({}));
+          probeResult.generateError = redactSecret(
+            genErr?.error?.message || genRes.statusText || `HTTP ${genRes.status}`,
+            geminiApiKey
+          );
+          probeResult.status = 'generate_failed';
+        } else {
+          probeResult.generateOk = true;
+        }
+      }
+    } catch (err) {
+      probeResult.status = 'network_error';
+      probeResult.upstreamError = redactSecret(err?.message || 'Request failed', geminiApiKey);
+    }
+
+    return res.status(200).json(probeResult);
+  }
+
   if (req.method !== 'POST') {
-    res.setHeader('Allow', 'POST');
+    res.setHeader('Allow', 'POST, GET');
     return res.status(405).json({ success: false, error: 'Method Not Allowed' });
   }
 
