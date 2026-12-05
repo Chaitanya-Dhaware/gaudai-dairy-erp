@@ -236,14 +236,17 @@ export default async function handler(req, res, deps = {}) {
   }
 
   // 4. Server-side credentials and model resolution
-  const geminiApiKey = process.env.GEMINI_API_KEY;
+  const geminiApiKey = process.env.GEMINI_API_KEY?.trim();
   if (!geminiApiKey) {
     console.error('Server Configuration Error: GEMINI_API_KEY is missing from environment.');
-    return res.status(500).json({ success: false, error: 'AI service is currently not configured.' });
+    return res.status(503).json({
+      success: false,
+      error: 'AI service is not configured: GEMINI_API_KEY is missing on the server. Please add a valid Gemini API key in Vercel Environment Variables.'
+    });
   }
 
   // Determine model: client requested model or env configuration or default
-  const configuredModel = process.env.GEMINI_MODEL || DEFAULT_GEMINI_MODEL;
+  const configuredModel = process.env.GEMINI_MODEL?.trim() || DEFAULT_GEMINI_MODEL;
   const targetModel = requestedModel || configuredModel;
 
   if (!ALLOWED_GEMINI_MODELS.has(targetModel)) {
@@ -253,46 +256,101 @@ export default async function handler(req, res, deps = {}) {
     });
   }
 
-  const url = `https://generativelanguage.googleapis.com/v1beta/models/${targetModel}:generateContent?key=${geminiApiKey}`;
-
   const payload = {
     contents,
     ...(system_instruction ? { system_instruction } : {}),
     ...(generationConfig ? { generationConfig } : {})
   };
 
-  try {
-    const fetchImpl = deps.fetch || fetch;
-    const upstreamRes = await fetchImpl(url, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json'
-      },
-      body: JSON.stringify(payload)
-    });
-
-    if (!upstreamRes.ok) {
-      let safeMsg = 'AI generation service returned an error.';
-      try {
-        const errJson = await upstreamRes.json();
-        if (errJson?.error?.code === 429) {
-          safeMsg = 'AI rate limit or quota exceeded. Please wait a moment and try again.';
-        } else if (errJson?.error?.status === 'INVALID_ARGUMENT') {
-          safeMsg = 'Invalid request arguments provided to AI service.';
-        }
-      } catch {
-        // Fallback to safeMsg without logging contents or body
+  const fetchImpl = deps.fetch || fetch;
+  const modelsToTry = [targetModel];
+  if (!requestedModel) {
+    for (const fallback of ['gemini-2.5-flash', 'gemini-3.5-flash', 'gemini-2.0-flash']) {
+      if (!modelsToTry.includes(fallback)) {
+        modelsToTry.push(fallback);
       }
-      return res.status(upstreamRes.status >= 500 ? 502 : upstreamRes.status).json({
+    }
+  }
+
+  let lastUpstreamRes = null;
+  let lastErrJson = null;
+
+  try {
+    for (let i = 0; i < modelsToTry.length; i++) {
+      const modelId = modelsToTry[i];
+      const url = `https://generativelanguage.googleapis.com/v1beta/models/${modelId}:generateContent?key=${geminiApiKey}`;
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), 35000);
+
+      let upstreamRes;
+      try {
+        upstreamRes = await fetchImpl(url, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json'
+          },
+          body: JSON.stringify(payload),
+          signal: controller.signal
+        });
+      } finally {
+        clearTimeout(timeoutId);
+      }
+
+      if (upstreamRes.ok) {
+        const data = await upstreamRes.json();
+        return res.status(200).json({ success: true, data });
+      }
+
+      lastUpstreamRes = upstreamRes;
+      lastErrJson = await upstreamRes.json().catch(() => null);
+
+      // Only retry with fallback models if the model itself was not found (404)
+      if (upstreamRes.status !== 404) {
+        break;
+      }
+      console.warn(`Gemini model "${modelId}" returned 404; trying next fallback model if available.`);
+    }
+
+    const upstreamStatus = lastUpstreamRes?.status || 502;
+    const errMessage = lastErrJson?.error?.message || '';
+    const errStatus = lastErrJson?.error?.status || '';
+    const errReason = lastErrJson?.error?.details?.[0]?.reason || '';
+
+    const isInvalidKey =
+      errReason === 'API_KEY_INVALID' ||
+      /api key not valid|api_key_invalid|api key expired|permission denied|unregistered callers/i.test(errMessage) ||
+      upstreamStatus === 401 ||
+      upstreamStatus === 403;
+
+    if (isInvalidKey) {
+      console.error('Gemini API key error:', upstreamStatus, errStatus || errReason);
+      return res.status(503).json({
         success: false,
-        error: safeMsg
+        error: 'Gemini API key is invalid, expired, or unauthorized. Please update GEMINI_API_KEY in Vercel Environment Variables.'
       });
     }
 
-    const data = await upstreamRes.json();
-    return res.status(200).json({ success: true, data });
+    let safeMsg = 'AI generation service returned an error.';
+    if (lastErrJson?.error?.code === 429 || upstreamStatus === 429) {
+      safeMsg = 'AI rate limit or quota exceeded. Please wait a moment and try again.';
+    } else if (upstreamStatus === 404) {
+      safeMsg = `Configured AI model "${targetModel}" is unavailable. Please check GEMINI_MODEL configuration.`;
+    } else if (errStatus === 'INVALID_ARGUMENT') {
+      safeMsg = 'Invalid request arguments provided to AI service.';
+    }
+
+    return res.status(upstreamStatus >= 500 ? 502 : upstreamStatus).json({
+      success: false,
+      error: safeMsg
+    });
   } catch (err) {
-    console.error('Gemini upstream network error:', err.message);
-    return res.status(502).json({ success: false, error: 'Failed to communicate with AI service.' });
+    const isTimeout = err?.name === 'AbortError';
+    console.error('Gemini upstream network error:', err?.message);
+    return res.status(isTimeout ? 504 : 502).json({
+      success: false,
+      error: isTimeout
+        ? 'AI service timed out. Please try again.'
+        : 'Failed to communicate with AI service.'
+    });
   }
 }

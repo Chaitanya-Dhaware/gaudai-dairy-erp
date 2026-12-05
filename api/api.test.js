@@ -451,6 +451,96 @@ describe('Serverless API Proxy & Security Gateway', () => {
       delete process.env.UPSTASH_REDIS_REST_URL;
       delete process.env.UPSTASH_REDIS_REST_TOKEN;
     });
+
+    it('returns 503 with clear diagnostic when GEMINI_API_KEY is missing', async () => {
+      const savedKey = process.env.GEMINI_API_KEY;
+      delete process.env.GEMINI_API_KEY;
+
+      const req = {
+        method: 'POST',
+        headers: { authorization: 'Bearer user_token_staff_1' },
+        body: { contents: [{ parts: [{ text: 'hi' }] }] }
+      };
+      const res = createMockRes();
+
+      await geminiHandler(req, res, { auth: mockAuth, db: mockDb });
+      expect(res.statusCode).toBe(503);
+      expect(res.body.error).toContain('GEMINI_API_KEY is missing');
+
+      if (savedKey) process.env.GEMINI_API_KEY = savedKey;
+    });
+
+    it('maps upstream 403/invalid API key errors to 503 instead of client 403', async () => {
+      const mockFetch = vi.fn().mockResolvedValue({
+        ok: false,
+        status: 403,
+        json: async () => ({
+          error: {
+            code: 403,
+            status: 'PERMISSION_DENIED',
+            message: 'API key expired or unregistered caller'
+          }
+        })
+      });
+
+      const req = {
+        method: 'POST',
+        headers: { authorization: 'Bearer user_token_staff_1' },
+        body: { contents: [{ parts: [{ text: 'hi' }] }] }
+      };
+      const res = createMockRes();
+
+      await geminiHandler(req, res, { auth: mockAuth, db: mockDb, fetch: mockFetch });
+      expect(res.statusCode).toBe(503);
+      expect(res.body.error).toContain('Gemini API key is invalid, expired, or unauthorized');
+    });
+
+    it('falls back to available Flash model when default model returns 404', async () => {
+      delete process.env.GEMINI_MODEL;
+      let calls = 0;
+      const mockFetch = vi.fn().mockImplementation(async () => {
+        calls++;
+        if (calls === 1) {
+          return {
+            ok: false,
+            status: 404,
+            json: async () => ({ error: { code: 404, status: 'NOT_FOUND', message: 'Model not found' } })
+          };
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ candidates: [{ content: { parts: [{ text: 'Fallback OK' }] } }] })
+        };
+      });
+
+      const req = {
+        method: 'POST',
+        headers: { authorization: 'Bearer user_token_staff_1' },
+        body: { contents: [{ parts: [{ text: 'hi' }] }] }
+      };
+      const res = createMockRes();
+
+      await geminiHandler(req, res, { auth: mockAuth, db: mockDb, fetch: mockFetch });
+      expect(res.statusCode).toBe(200);
+      expect(res.body.success).toBe(true);
+      expect(calls).toBe(2);
+    });
+
+    it('GET /api/gemini reports missing key safely without leaking secrets', async () => {
+      const savedKey = process.env.GEMINI_API_KEY;
+      delete process.env.GEMINI_API_KEY;
+
+      const req = { method: 'GET', headers: {}, query: {} };
+      const res = createMockRes();
+      await geminiHandler(req, res, { auth: mockAuth, db: mockDb });
+
+      expect(res.statusCode).toBe(200);
+      expect(res.body.status).toBe('misconfigured');
+      expect(res.body.hasApiKey).toBe(false);
+
+      if (savedKey) process.env.GEMINI_API_KEY = savedKey;
+    });
   });
 
   // ─── 4. USER MANAGEMENT ENDPOINT (users.js) ───────────────────────

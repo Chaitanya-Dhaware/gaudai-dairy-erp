@@ -119,11 +119,27 @@ export const useChatStore = create((set, get) => ({
         return;
       }
 
-      // Build conversation history for context (last 10 messages)
-      const recentMessages = [...get().messages].slice(-10).map(m => ({
-        role: m.role === 'assistant' ? 'model' : 'user',
-        text: m.content
-      }));
+      // Build sanitized conversation history for context (last 10 non-error messages)
+      const rawRecent = [...get().messages]
+        .filter(m => m.type !== 'error' && typeof m.content === 'string' && m.content.trim().length > 0)
+        .slice(-10)
+        .map(m => ({
+          role: m.role === 'assistant' ? 'model' : 'user',
+          text: m.content
+        }));
+
+      // Gemini requires history to start with a user message and alternate turns cleanly
+      while (rawRecent.length > 0 && rawRecent[0].role !== 'user') {
+        rawRecent.shift();
+      }
+      const recentMessages = [];
+      for (const msg of rawRecent) {
+        if (recentMessages.length > 0 && recentMessages[recentMessages.length - 1].role === msg.role) {
+          recentMessages[recentMessages.length - 1].text += `\n\n${msg.text}`;
+        } else {
+          recentMessages.push({ ...msg });
+        }
+      }
 
       // Process through Gemini AI (with active file context if present)
       const result = await processConversation(recentMessages, snapshot, get().activeFileContext);

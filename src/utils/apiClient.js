@@ -43,7 +43,8 @@ export async function apiRequest(endpoint, options = {}, deps = {}) {
     };
   }
 
-  // Helper to execute request with a given token
+  // Helper to execute request with a given token and timeout protection
+  const timeoutMs = typeof options.timeoutMs === 'number' ? options.timeoutMs : 45000;
   const executeWithToken = async (token) => {
     const headers = {
       'Content-Type': 'application/json',
@@ -51,10 +52,20 @@ export async function apiRequest(endpoint, options = {}, deps = {}) {
       Authorization: `Bearer ${token}`
     };
 
-    return await fetchImpl(endpoint, {
-      ...options,
-      headers
-    });
+    const controller = !options.signal && typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
+
+    try {
+      const fetchOptions = {
+        ...options,
+        headers,
+        ...(controller ? { signal: controller.signal } : {})
+      };
+      delete fetchOptions.timeoutMs;
+      return await fetchImpl(endpoint, fetchOptions);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
   };
 
   try {
@@ -132,6 +143,14 @@ export async function apiRequest(endpoint, options = {}, deps = {}) {
 
     return jsonResult;
   } catch (netErr) {
+    if (netErr?.name === 'AbortError') {
+      return {
+        success: false,
+        error: 'विनंतीची वेळ संपली. कृपया पुन्हा प्रयत्न करा / Request timed out. Please try again.',
+        isNetworkError: true,
+        code: 408
+      };
+    }
     console.error('apiRequest network error:', netErr.message);
     return {
       success: false,

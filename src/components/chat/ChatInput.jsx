@@ -164,8 +164,9 @@ export default function ChatInput() {
 
   const handleDragLeave = (e) => {
     e.preventDefault();
-    dragCounterRef.current--;
-    if (dragCounterRef.current === 0) {
+    dragCounterRef.current = Math.max(0, dragCounterRef.current - 1);
+    if (dragCounterRef.current === 0 || !e.currentTarget.contains(e.relatedTarget)) {
+      dragCounterRef.current = 0;
       setIsDragOver(false);
     }
   };
@@ -345,13 +346,13 @@ export default function ChatInput() {
           onKeyDown={handleKeyDown}
           placeholder={
             isProcessing
-              ? 'AI is processing...'
+              ? 'AI is processing... (you can keep typing)'
               : selectedFiles.length > 0
               ? 'Add a task or question about these files...'
               : 'Type a message or drop files here...'
           }
           rows={1}
-          disabled={isProcessing}
+          aria-label="Message Gaudai AI"
         />
 
         {/* Voice input button */}
