@@ -23,7 +23,7 @@ export const ALLOWED_GEMINI_MODELS = new Set([
 // Default model is resolved via GEMINI_MODEL env var if configured.
 // NOTE: Verify current Google AI model names and lifecycle status periodically;
 // models retired by Google will be rejected by the API.
-export const DEFAULT_GEMINI_MODEL = 'gemini-3.8-flash';
+export const DEFAULT_GEMINI_MODEL = 'gemini-3.5-flash-lite';
 
 function redactSecret(text, secret) {
   if (!text || typeof text !== 'string') return '';
@@ -271,7 +271,7 @@ export default async function handler(req, res, deps = {}) {
   const fetchImpl = deps.fetch || fetch;
   const modelsToTry = [targetModel];
   if (!requestedModel) {
-    for (const fallback of ['gemini-2.5-flash', 'gemini-3.5-flash', 'gemini-2.0-flash']) {
+    for (const fallback of ['gemini-3.5-flash-lite', 'gemini-3.1-flash-lite', 'gemini-2.0-flash']) {
       if (!modelsToTry.includes(fallback)) {
         modelsToTry.push(fallback);
       }
@@ -280,13 +280,16 @@ export default async function handler(req, res, deps = {}) {
 
   let lastUpstreamRes = null;
   let lastErrJson = null;
+  let lastNetworkErr = null;
 
   try {
     for (let i = 0; i < modelsToTry.length; i++) {
       const modelId = modelsToTry[i];
+      const hasFallback = i < modelsToTry.length - 1;
+      const attemptTimeoutMs = hasFallback ? 15000 : 35000;
       const url = `https://generativelanguage.googleapis.com/v1beta/models/${modelId}:generateContent?key=${geminiApiKey}`;
       const controller = new AbortController();
-      const timeoutId = setTimeout(() => controller.abort(), 35000);
+      const timeoutId = setTimeout(() => controller.abort(), attemptTimeoutMs);
 
       let upstreamRes;
       try {
@@ -298,6 +301,14 @@ export default async function handler(req, res, deps = {}) {
           body: JSON.stringify(payload),
           signal: controller.signal
         });
+      } catch (fetchErr) {
+        clearTimeout(timeoutId);
+        lastNetworkErr = fetchErr;
+        if (fetchErr?.name === 'AbortError' && hasFallback) {
+          console.warn(`Gemini model "${modelId}" timed out after ${attemptTimeoutMs}ms; trying fallback model.`);
+          continue;
+        }
+        throw fetchErr;
       } finally {
         clearTimeout(timeoutId);
       }
@@ -310,11 +321,15 @@ export default async function handler(req, res, deps = {}) {
       lastUpstreamRes = upstreamRes;
       lastErrJson = await upstreamRes.json().catch(() => null);
 
-      // Only retry with fallback models if the model itself was not found (404)
+      // Retry with fallback models if the model itself was not found (404)
       if (upstreamRes.status !== 404) {
         break;
       }
       console.warn(`Gemini model "${modelId}" returned 404; trying next fallback model if available.`);
+    }
+
+    if (!lastUpstreamRes && lastNetworkErr) {
+      throw lastNetworkErr;
     }
 
     const upstreamStatus = lastUpstreamRes?.status || 502;
