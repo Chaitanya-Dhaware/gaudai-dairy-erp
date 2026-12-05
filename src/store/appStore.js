@@ -226,6 +226,34 @@ export const useAppStore = create((set, get) => ({
     }
   },
 
+  updateFarmer: async (farmerId, updates) => {
+    set({ loading: true });
+    try {
+      const res = await FS.updateFarmer(farmerId, updates);
+      if (res.success) {
+        toast.success('शेतकरी माहिती अपडेट केली / Farmer details updated!');
+        set({
+          farmers: get().farmers.map(f =>
+            f.farmer_id === farmerId ? { ...f, ...res.data } : f
+          )
+        });
+        invalidateCache('farmers');
+        return true;
+      }
+      if (res.code === 'permission-denied' || /permission/i.test(res.error || '')) {
+        toast.error('परवानगी नाही: फक्त Admin शेतकरी माहिती बदलू शकतात / Permission denied: Admin role required.');
+      } else {
+        toast.error(res.error || 'माहिती अपडेट करण्यात अडचण / Update error');
+      }
+      return false;
+    } catch {
+      toast.error('माहिती अपडेट करण्यात अडचण / Update error');
+      return false;
+    } finally {
+      set({ loading: false });
+    }
+  },
+
   deleteFarmer: async (farmerId) => {
     set({ loading: true });
     try {

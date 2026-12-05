@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useAppStore } from '../store/appStore';
-import { Search, UserPlus, FileInput, IndianRupee, BarChart2, Calendar, Trash2 } from 'lucide-react';
+import { Search, UserPlus, FileInput, IndianRupee, BarChart2, Calendar, Trash2, Edit2, X } from 'lucide-react';
 import { toast } from 'react-hot-toast';
 
 export function CollectionWorkspace() {
@@ -12,6 +12,7 @@ export function CollectionWorkspace() {
     collections,
     settings,
     registerFarmer,
+    updateFarmer,
     deleteFarmer,
     addMilkCollection,
     markFarmerPaid,
@@ -90,6 +91,7 @@ export function CollectionWorkspace() {
           <FarmerRegistration
             farmers={farmers}
             registerFarmer={registerFarmer}
+            updateFarmer={updateFarmer}
             deleteFarmer={deleteFarmer}
             loading={loading}
             t={t}
@@ -146,6 +148,7 @@ export function CollectionWorkspace() {
 function FarmerRegistration({
   farmers,
   registerFarmer,
+  updateFarmer,
   deleteFarmer,
   loading,
   t,
@@ -157,6 +160,43 @@ function FarmerRegistration({
   const [address, setAddress] = useState('');
   const [milkType, setMilkType] = useState('Cow');
   const [searchQuery, setSearchQuery] = useState('');
+
+  // Edit Farmer modal state
+  const [editingFarmer, setEditingFarmer] = useState(null);
+  const [editForm, setEditForm] = useState({ name: '', mobile: '', address: '', milk_type: 'Cow' });
+
+  const openEditModal = (farmer) => {
+    setEditingFarmer(farmer);
+    setEditForm({
+      name: farmer.name || '',
+      mobile: farmer.mobile || '',
+      address: farmer.address || '',
+      milk_type: farmer.milk_type || 'Cow'
+    });
+  };
+
+  const handleEditSave = async (e) => {
+    e.preventDefault();
+    if (!editingFarmer) return;
+    if (editForm.name.trim().length < 2) {
+      toast.error(isMarathi ? 'नाव किमान २ अक्षरी असावे' : 'Name must be at least 2 chars');
+      return;
+    }
+    const trimmedMobile = editForm.mobile.trim();
+    if (trimmedMobile && !/^\d{10}$/.test(trimmedMobile)) {
+      toast.error(isMarathi ? 'मोबाईल नंबर १० अंकी असावा' : 'Mobile must be exactly 10 digits');
+      return;
+    }
+    const success = await updateFarmer(editingFarmer.farmer_id, {
+      name: editForm.name.trim(),
+      mobile: trimmedMobile,
+      address: editForm.address.trim(),
+      milk_type: editForm.milk_type
+    });
+    if (success) {
+      setEditingFarmer(null);
+    }
+  };
 
   const handleSubmit = async (e) => {
     e.preventDefault();
@@ -300,13 +340,24 @@ function FarmerRegistration({
                     {formatCurrency(f.current_due)}
                   </td>
                   <td className="py-3.5 px-4 text-right">
-                    <button
-                      onClick={() => handleDeleteClick(f)}
-                      className="p-1.5 text-danger hover:bg-danger/10 rounded-lg transition-all cursor-pointer inline-flex items-center justify-center"
-                      title={isMarathi ? 'शेतकरी हटवा' : 'Delete Farmer'}
-                    >
-                      <Trash2 className="w-3.5 h-3.5" />
-                    </button>
+                    <div className="inline-flex items-center justify-end gap-1">
+                      <button
+                        onClick={() => openEditModal(f)}
+                        className="p-1.5 text-primary hover:bg-primary/10 rounded-lg transition-all cursor-pointer inline-flex items-center justify-center"
+                        title={isMarathi ? 'शेतकरी माहिती बदला' : 'Edit Farmer'}
+                        aria-label={`Edit ${f.name}`}
+                      >
+                        <Edit2 className="w-3.5 h-3.5" />
+                      </button>
+                      <button
+                        onClick={() => handleDeleteClick(f)}
+                        className="p-1.5 text-danger hover:bg-danger/10 rounded-lg transition-all cursor-pointer inline-flex items-center justify-center"
+                        title={isMarathi ? 'शेतकरी हटवा' : 'Delete Farmer'}
+                        aria-label={`Delete ${f.name}`}
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
                   </td>
                 </tr>
               ))}
@@ -321,6 +372,114 @@ function FarmerRegistration({
           </table>
         </div>
       </div>
+
+      {/* Edit Farmer Modal */}
+      {editingFarmer && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 backdrop-blur-xs p-4"
+          onClick={() => !loading && setEditingFarmer(null)}
+        >
+          <div
+            className="bg-white rounded-2xl w-full max-w-md p-6 border border-black/[0.08] shadow-xl space-y-4"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between border-b border-black/[0.06] pb-3">
+              <div>
+                <h4 className="text-base font-bold font-head text-primary">
+                  {isMarathi ? 'शेतकरी माहिती बदला' : 'Edit Farmer Information'}
+                </h4>
+                <p className="text-xs font-mono text-textSecondary mt-0.5">{editingFarmer.farmer_id}</p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setEditingFarmer(null)}
+                disabled={loading}
+                className="p-1.5 rounded-lg text-textSecondary hover:bg-black/5 transition-all"
+                aria-label="Close edit modal"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <form onSubmit={handleEditSave} className="space-y-4">
+              <div>
+                <label className="block text-xs font-semibold text-textSecondary mb-1.5">
+                  {t('collection.farmerName')} *
+                </label>
+                <input
+                  type="text"
+                  value={editForm.name}
+                  onChange={(e) => setEditForm(prev => ({ ...prev, name: e.target.value }))}
+                  placeholder={isMarathi ? 'नाव लिहा' : 'Enter name'}
+                  className="w-full px-3 py-2 border border-black/[0.08] rounded-xl text-sm bg-background focus:outline-none focus:border-primary"
+                  required
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold text-textSecondary mb-1.5">
+                  {t('label.mobile')}
+                </label>
+                <input
+                  type="tel"
+                  value={editForm.mobile}
+                  onChange={(e) => setEditForm(prev => ({ ...prev, mobile: e.target.value }))}
+                  placeholder="10-digit number"
+                  className="w-full px-3 py-2 border border-black/[0.08] rounded-xl text-sm bg-background focus:outline-none focus:border-primary font-mono"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold text-textSecondary mb-1.5">
+                  {t('label.address')}
+                </label>
+                <input
+                  type="text"
+                  value={editForm.address}
+                  onChange={(e) => setEditForm(prev => ({ ...prev, address: e.target.value }))}
+                  placeholder={isMarathi ? 'पत्ता / गाव' : 'Village / address'}
+                  className="w-full px-3 py-2 border border-black/[0.08] rounded-xl text-sm bg-background focus:outline-none focus:border-primary"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold text-textSecondary mb-1.5">
+                  {t('collection.milkType')}
+                </label>
+                <select
+                  value={editForm.milk_type}
+                  onChange={(e) => setEditForm(prev => ({ ...prev, milk_type: e.target.value }))}
+                  className="w-full px-3 py-2 border border-black/[0.08] rounded-xl text-sm bg-background focus:outline-none focus:border-primary"
+                >
+                  <option value="Cow">{t('collection.cow')}</option>
+                  <option value="Buffalo">{t('collection.buffalo')}</option>
+                  <option value="Mixed">{t('collection.mixed')}</option>
+                </select>
+              </div>
+
+              <div className="flex justify-end gap-2 pt-2 border-t border-black/[0.06]">
+                <button
+                  type="button"
+                  onClick={() => setEditingFarmer(null)}
+                  disabled={loading}
+                  className="px-4 py-2 border border-black/[0.08] rounded-xl text-xs font-semibold text-textSecondary hover:bg-black/5 transition-all cursor-pointer"
+                >
+                  {isMarathi ? 'रद्द करा' : 'Cancel'}
+                </button>
+                <button
+                  type="submit"
+                  disabled={loading}
+                  className="px-5 py-2 bg-primary hover:bg-primary-light text-white text-xs font-semibold rounded-xl transition-all cursor-pointer disabled:opacity-50"
+                >
+                  {loading
+                    ? (isMarathi ? 'जतन करत आहे...' : 'Saving...')
+                    : (isMarathi ? 'बदल जतन करा' : 'Save Changes')}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

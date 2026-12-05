@@ -303,6 +303,35 @@ export async function registerFarmer(data) {
 }
 
 /**
+ * Update an existing farmer's profile in Firestore.
+ */
+export async function updateFarmer(farmerId, updates) {
+  const cleanUpdates = {
+    name: updates.name?.trim() || '',
+    mobile: updates.mobile?.trim() || '',
+    address: updates.address?.trim() || '',
+    milk_type: updates.milk_type || 'Cow',
+    updated_at: new Date().toISOString()
+  };
+
+  if (IS_MOCK_MODE) {
+    const farmers = JSON.parse(localStorage.getItem('GAUDAI_FARMERS') || '[]');
+    const updatedList = farmers.map(f =>
+      f.farmer_id === farmerId ? { ...f, ...cleanUpdates } : f
+    );
+    localStorage.setItem('GAUDAI_FARMERS', JSON.stringify(updatedList));
+    return { success: true, message: 'Farmer updated successfully', data: cleanUpdates };
+  }
+  try {
+    await updateDoc(doc(db, 'farmers', farmerId), cleanUpdates);
+    return { success: true, message: 'Farmer updated successfully', data: cleanUpdates };
+  } catch (err) {
+    console.error('updateFarmer error:', err);
+    return { success: false, error: err.message, code: err.code };
+  }
+}
+
+/**
  * Delete a farmer from Firestore.
  */
 export async function deleteFarmer(farmerId) {
