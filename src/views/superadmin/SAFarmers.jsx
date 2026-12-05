@@ -23,18 +23,18 @@ export default function SAFarmers() {
   const [viewing, setViewing] = useState(null);
   const [confirm, setConfirm] = useState(null);
   const [busy, setBusy] = useState(false);
-  const [form, setForm] = useState({ name: '', mobile: '', address: '', milk_type: 'Cow', current_due: 0, active: true });
+  const [form, setForm] = useState({ name: '', name_mr: '', mobile: '', address: '', milk_type: 'Cow', current_due: 0, active: true });
   const [formErrors, setFormErrors] = useState({});
 
   const filtered = farmers.filter(f => {
-    const matchSearch = !search || [f.name, f.farmer_id, f.mobile, f.address].some(v => v?.toLowerCase().includes(search.toLowerCase()));
+    const matchSearch = !search || [f.name, f.name_mr, f.farmer_id, f.mobile, f.address].some(v => v?.toLowerCase().includes(search.toLowerCase()));
     const matchStatus = statusFilter === 'all' || (statusFilter === 'active' ? f.active !== false : f.active === false);
     return matchSearch && matchStatus;
   });
 
   const openEdit = (f) => {
     setEditing(f);
-    setForm({ name: f.name || '', mobile: f.mobile || '', address: f.address || '', milk_type: f.milk_type || 'Cow', current_due: f.current_due || 0, active: f.active !== false });
+    setForm({ name: f.name || '', name_mr: f.name_mr || '', mobile: f.mobile || '', address: f.address || '', milk_type: f.milk_type || 'Cow', current_due: f.current_due || 0, active: f.active !== false });
     setFormErrors({});
     setViewing(null);
     setDrawerOpen(true);
@@ -42,7 +42,7 @@ export default function SAFarmers() {
 
   const openCreate = () => {
     setEditing(null);
-    setForm({ name: '', mobile: '', address: '', milk_type: 'Cow', current_due: 0, active: true });
+    setForm({ name: '', name_mr: '', mobile: '', address: '', milk_type: 'Cow', current_due: 0, active: true });
     setFormErrors({});
     setDrawerOpen(true);
   };
@@ -106,6 +106,7 @@ export default function SAFarmers() {
   const columns = [
     { key: 'farmer_id', label: 'ID' },
     { key: 'name', label: 'Name' },
+    { key: 'name_mr', label: 'Marathi Name', render: (v) => v || '—' },
     { key: 'mobile', label: 'Mobile' },
     { key: 'milk_type', label: 'Type' },
     { key: 'current_due', label: 'Due', render: (v) => <span className={parseFloat(v) > 0 ? 'text-danger font-bold' : 'text-primary font-bold'}>{fmt(v)}</span> },
@@ -155,6 +156,7 @@ export default function SAFarmers() {
             {[
               ['Farmer ID', viewing.farmer_id],
               ['Name', viewing.name],
+              ['Marathi Name', viewing.name_mr || '—'],
               ['Mobile', viewing.mobile || '—'],
               ['Address', viewing.address || '—'],
               ['Milk Type', viewing.milk_type || '—'],
@@ -179,6 +181,9 @@ export default function SAFarmers() {
         <div className="space-y-4">
           <FormField label="Full Name" required error={formErrors.name}>
             <Input value={form.name} onChange={e => setForm(f => ({ ...f, name: e.target.value }))} placeholder="e.g. Ramesh Patil" />
+          </FormField>
+          <FormField label="Marathi Name (मराठी नाव)">
+            <Input value={form.name_mr} onChange={e => setForm(f => ({ ...f, name_mr: e.target.value }))} placeholder="उदा. रमेश पाटील" />
           </FormField>
           <FormField label="Mobile Number">
             <Input value={form.mobile} onChange={e => setForm(f => ({ ...f, mobile: e.target.value }))} placeholder="e.g. 9876543210" type="tel" />

@@ -248,6 +248,17 @@ export function computeCashFlow(collections, sales, expenses) {
 // ─── WRITE OPERATIONS ───────────────────────────────────────────────
 
 /**
+ * Resolve farmer display name based on active language.
+ */
+export function getFarmerDisplayName(farmer, isMarathi = false) {
+  if (!farmer) return '';
+  if (isMarathi) {
+    return (farmer.name_mr && farmer.name_mr.trim()) || farmer.name || '';
+  }
+  return farmer.name || farmer.name_mr || '';
+}
+
+/**
  * Register a new farmer in Firestore.
  */
 export async function registerFarmer(data) {
@@ -264,6 +275,7 @@ export async function registerFarmer(data) {
     const newFarmer = {
       farmer_id: farmerId,
       name: data.name,
+      name_mr: data.name_mr?.trim() || '',
       mobile: data.mobile || '',
       address: data.address || '',
       milk_type: data.milk_type || 'Cow',
@@ -288,6 +300,7 @@ export async function registerFarmer(data) {
     const newFarmer = {
       farmer_id: farmerId,
       name: data.name,
+      name_mr: data.name_mr?.trim() || '',
       mobile: data.mobile || '',
       address: data.address || '',
       milk_type: data.milk_type || 'Cow',
@@ -304,15 +317,17 @@ export async function registerFarmer(data) {
 
 /**
  * Update an existing farmer's profile in Firestore.
+ * Only updates fields explicitly provided in `updates`.
  */
 export async function updateFarmer(farmerId, updates) {
   const cleanUpdates = {
-    name: updates.name?.trim() || '',
-    mobile: updates.mobile?.trim() || '',
-    address: updates.address?.trim() || '',
-    milk_type: updates.milk_type || 'Cow',
     updated_at: new Date().toISOString()
   };
+  if (updates.name !== undefined) cleanUpdates.name = updates.name.trim();
+  if (updates.name_mr !== undefined) cleanUpdates.name_mr = updates.name_mr.trim();
+  if (updates.mobile !== undefined) cleanUpdates.mobile = updates.mobile.trim();
+  if (updates.address !== undefined) cleanUpdates.address = updates.address.trim();
+  if (updates.milk_type !== undefined) cleanUpdates.milk_type = updates.milk_type || 'Cow';
 
   if (IS_MOCK_MODE) {
     const farmers = JSON.parse(localStorage.getItem('GAUDAI_FARMERS') || '[]');

@@ -6,6 +6,8 @@ import { normalizePhoneNumber, normalizeText } from '../../utils/bulkImportServi
 
 function SingleActionCard({ action, isProcessing, rejectAction, confirmAction }) {
   const { type, data, summary } = action;
+  const isBatchFarmerNames = type === 'BATCH_UPDATE_FARMER_NAMES' && Array.isArray(data?.updates);
+
   return (
     <div className="gaudai-action-card">
       <div className="gaudai-action-card-header">
@@ -20,11 +22,34 @@ function SingleActionCard({ action, isProcessing, rejectAction, confirmAction })
         </p>
       )}
 
-      <table className="gaudai-action-table">
-        <tbody>
-          {renderDataFields(type, data)}
-        </tbody>
-      </table>
+      {isBatchFarmerNames ? (
+        <div style={{ maxHeight: '220px', overflowY: 'auto', marginBottom: '8px' }}>
+          <table className="gaudai-action-table">
+            <thead>
+              <tr>
+                <th>ID</th>
+                <th>English Name</th>
+                <th>Marathi Name</th>
+              </tr>
+            </thead>
+            <tbody>
+              {data.updates.map((u, idx) => (
+                <tr key={u.farmer_id || idx}>
+                  <td style={{ fontFamily: 'monospace' }}>{u.farmer_id}</td>
+                  <td>{u.name || '—'}</td>
+                  <td>{u.name_mr || '—'}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      ) : (
+        <table className="gaudai-action-table">
+          <tbody>
+            {renderDataFields(type, data)}
+          </tbody>
+        </table>
+      )}
 
       <div className="gaudai-action-buttons">
         <button
@@ -808,7 +833,8 @@ function renderDataFields(type, data) {
       break;
     case 'REGISTER_FARMER':
       fields.push(
-        ['Name', data.name],
+        ['Name (English)', data.name],
+        ['Name (Marathi)', data.name_mr || '—'],
         ['Mobile', data.mobile || '—'],
         ['Milk Type', data.milk_type || 'Cow'],
         ['Address', data.address || '—']
@@ -844,6 +870,7 @@ function getTypeLabel(type) {
     RECORD_PAYMENT: 'Payment',
     MARK_FARMER_PAID: 'Payment',
     REGISTER_FARMER: 'New Farmer',
+    BATCH_UPDATE_FARMER_NAMES: 'Update Farmer Names',
     ADD_CUSTOMER: 'New Customer'
   };
   return labels[type] || type;
@@ -857,6 +884,7 @@ function getTypeIcon(type) {
     RECORD_PAYMENT: '💳',
     MARK_FARMER_PAID: '💳',
     REGISTER_FARMER: '👨‍🌾',
+    BATCH_UPDATE_FARMER_NAMES: '👨‍🌾',
     ADD_CUSTOMER: '🏪'
   };
   return icons[type] || '📋';

@@ -24,7 +24,7 @@ export function buildSystemPrompt(storeSnapshot) {
   const { farmers = [], customers = [], products = [], settings = {}, collections = [], sales = [], expenses = [] } = storeSnapshot;
 
   const today = new Date().toLocaleDateString('en-CA');
-  const farmerList = farmers.slice(0, 50).map(f => `${f.farmer_id}: ${f.name} (${f.milk_type}, Due: ₹${f.current_due || 0})`).join('\n');
+  const farmerList = farmers.slice(0, 100).map(f => `${f.farmer_id}: ${f.name}${f.name_mr ? ` / ${f.name_mr}` : ''} (${f.milk_type}, Due: ₹${f.current_due || 0})`).join('\n');
   const customerList = customers.slice(0, 50).map(c => `${c.customer_id}: ${c.shop_name} / ${c.owner_name} (Due: ₹${c.current_due || 0})`).join('\n');
   const productList = products.map(p => `${p.product_id}: ${p.product_name} — ₹${p.unit_price} (${p.category})`).join('\n');
 
@@ -67,11 +67,12 @@ You can perform the following actions by responding with a JSON action block:
 3. ADD_SALE — Add a sales bill
 4. RECORD_PAYMENT — Record customer payment
 5. MARK_FARMER_PAID — Record farmer payment
-6. REGISTER_FARMER — Register a new farmer
-7. ADD_CUSTOMER — Add a new customer
-8. QUERY_DATA — Answer questions from business data
-9. GENERATE_REPORT — Generate a business report
-10. OCR_RESULT — Present extracted OCR data for confirmation
+6. REGISTER_FARMER — Register a new farmer (include both English "name" and Marathi Devanagari "name_mr")
+7. BATCH_UPDATE_FARMER_NAMES — Add or update Marathi ("name_mr") and/or English ("name") names on existing registered farmers without deleting their IDs or dues
+8. ADD_CUSTOMER — Add a new customer
+9. QUERY_DATA — Answer questions from business data
+10. GENERATE_REPORT — Generate a business report
+11. OCR_RESULT — Present extracted OCR data for confirmation
 
 ═══ RESPONSE FORMAT ═══
 When the user asks you to perform a data operation, respond with BOTH:
@@ -98,15 +99,31 @@ Example for adding milk collection:
 
 For queries/reports, just respond with a clear, formatted answer. Use ₹ for currency. Be concise but thorough.
 
+Example for updating Marathi/English names on existing registered farmers (BATCH_UPDATE_FARMER_NAMES):
+\`\`\`action
+{
+  "type": "BATCH_UPDATE_FARMER_NAMES",
+  "data": {
+    "updates": [
+      { "farmer_id": "F-01", "name": "Chaitanya", "name_mr": "चैतन्य" },
+      { "farmer_id": "F-02", "name": "Krishna", "name_mr": "कृष्णा" }
+    ]
+  },
+  "summary": "Update Marathi and English names for 2 registered farmers"
+}
+\`\`\`
+
 ═══ RULES ═══
-1. ALWAYS fuzzy-match farmer/customer names against the registered lists above. If no match found, ask for clarification.
+1. ALWAYS fuzzy-match farmer/customer names (English or Marathi) against the registered lists above. If no match found, ask for clarification.
 2. ALWAYS calculate rates: Rate = Fat × ${settings.baseRate || 8.5}, Total = Rate × Quantity
 3. NEVER invent farmer_ids or customer_ids — use only IDs from the lists above.
-4. For dates: understand "today", "yesterday", "last week", DD/MM/YYYY, DD-MM-YYYY, etc.
-5. When showing amounts, use Indian number formatting (₹1,23,456).
-6. Respond in the same language the user writes in (English, Marathi, or Hindi).
-7. For ambiguous requests, ask clarifying questions.
-8. When the user uploads an image, it will be processed separately — you'll receive extracted OCR data to present.`;
+4. When registering a new farmer (REGISTER_FARMER), ALWAYS include both "name" (English) and "name_mr" (Marathi Devanagari transliteration).
+5. When asked to add/update Marathi names for existing farmers (even if the user says "exchange names"), NEVER delete farmers — use BATCH_UPDATE_FARMER_NAMES with their existing farmer_id so dues and history stay intact.
+6. For dates: understand "today", "yesterday", "last week", DD/MM/YYYY, DD-MM-YYYY, etc.
+7. When showing amounts, use Indian number formatting (₹1,23,456).
+8. Respond in the same language the user writes in (English, Marathi, or Hindi).
+9. For ambiguous requests, ask clarifying questions.
+10. When the user uploads an image, it will be processed separately — you'll receive extracted OCR data to present.`;
 }
 
 // ─── OCR SYSTEM PROMPT ──────────────────────────────────────────────
@@ -152,7 +169,7 @@ RESPOND WITH STRICT JSON FORMAT:
         // For EXPENSE: reason, amount, category
         // For PAYMENT: amount, type (received/paid)
         // For CUSTOMER_LIST: shop_name, owner_name, mobile, address
-        // For FARMER_LIST: name, mobile, address, milk_type
+        // For FARMER_LIST: name, name_mr, mobile, address, milk_type
       }
     }
   ],
@@ -218,7 +235,7 @@ RESPOND WITH STRICT JSON FORMAT:
         // For EXPENSE: reason, amount, category
         // For PAYMENT: amount, type (received/paid)
         // For CUSTOMER_LIST: shop_name, owner_name, mobile, address
-        // For FARMER_LIST: name, mobile, address, milk_type
+        // For FARMER_LIST: name, name_mr, mobile, address, milk_type
       }
     }
   ],
@@ -1000,6 +1017,7 @@ export async function executeAction(action, appStore) {
       case 'REGISTER_FARMER': {
         const success = await appStore.getState().registerFarmer({
           name: data.name,
+          name_mr: data.name_mr || '',
           mobile: data.mobile || '',
           address: data.address || '',
           milk_type: data.milk_type || 'Cow'
@@ -1007,8 +1025,31 @@ export async function executeAction(action, appStore) {
         return {
           success,
           message: success
-            ? `✅ New farmer registered: ${data.name}`
+            ? `✅ New farmer registered: ${data.name}${data.name_mr ? ` (${data.name_mr})` : ''}`
             : '❌ Failed to register farmer. Please try again.'
+        };
+      }
+
+      case 'BATCH_UPDATE_FARMER_NAMES': {
+        const updatesList = Array.isArray(data.updates) ? data.updates : [];
+        if (updatesList.length === 0) {
+          return { success: false, message: '❌ No farmer updates provided.' };
+        }
+        let updatedCount = 0;
+        for (const item of updatesList) {
+          if (!item?.farmer_id) continue;
+          const payload = {};
+          if (item.name && item.name.trim()) payload.name = item.name.trim();
+          if (item.name_mr && item.name_mr.trim()) payload.name_mr = item.name_mr.trim();
+          if (Object.keys(payload).length === 0) continue;
+          const ok = await appStore.getState().updateFarmer(item.farmer_id, payload);
+          if (ok) updatedCount++;
+        }
+        return {
+          success: updatedCount > 0,
+          message: updatedCount > 0
+            ? `✅ Updated bilingual names for ${updatedCount}/${updatesList.length} farmers!`
+            : '❌ Failed to update farmer names.'
         };
       }
 
@@ -1167,8 +1208,10 @@ export async function executeAction(action, appStore) {
             results.push({ name: entry.matched_name || entry.name, success });
           } else if (data.document_type === 'FARMER_LIST' || data.document_type === 'FARMERS') {
             const farmerName = entry.fields?.name || entry.name;
+            const farmerNameMr = entry.fields?.name_mr || '';
             const success = await appStore.getState().registerFarmer({
               name: farmerName,
+              name_mr: farmerNameMr,
               mobile: entry.fields?.mobile || '',
               address: entry.fields?.address || '',
               milk_type: entry.fields?.milk_type || 'Cow'
@@ -1312,14 +1355,19 @@ function fuzzyMatchName(input, records, nameField) {
 
   const normalized = input.toLowerCase().trim();
 
-  // Exact match first
-  const exact = records.find(r => (r[nameField] || '').toLowerCase().trim() === normalized);
+  // Exact match first (checks primary field and Marathi name_mr when matching names)
+  const exact = records.find(r =>
+    (r[nameField] || '').toLowerCase().trim() === normalized ||
+    (nameField === 'name' && (r.name_mr || '').toLowerCase().trim() === normalized)
+  );
   if (exact) return exact;
 
   // Partial / contains match
   const partial = records.find(r => {
     const name = (r[nameField] || '').toLowerCase().trim();
-    return name.includes(normalized) || normalized.includes(name);
+    const nameMr = nameField === 'name' ? (r.name_mr || '').toLowerCase().trim() : '';
+    return (name && (name.includes(normalized) || normalized.includes(name))) ||
+      (nameMr && (nameMr.includes(normalized) || normalized.includes(nameMr)));
   });
   if (partial) return partial;
 

@@ -1,7 +1,9 @@
 import { useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useAppStore } from '../store/appStore';
-import { Search, UserPlus, FileInput, IndianRupee, BarChart2, Calendar, Trash2, Edit2, X } from 'lucide-react';
+import { getFarmerDisplayName } from '../utils/firestoreService';
+import { generateContent } from '../utils/gemini';
+import { Search, UserPlus, FileInput, IndianRupee, BarChart2, Calendar, Trash2, Edit2, X, Languages } from 'lucide-react';
 import { toast } from 'react-hot-toast';
 
 export function CollectionWorkspace() {
@@ -156,19 +158,22 @@ function FarmerRegistration({
   formatCurrency
 }) {
   const [name, setName] = useState('');
+  const [nameMr, setNameMr] = useState('');
   const [mobile, setMobile] = useState('');
   const [address, setAddress] = useState('');
   const [milkType, setMilkType] = useState('Cow');
   const [searchQuery, setSearchQuery] = useState('');
+  const [translating, setTranslating] = useState(false);
 
   // Edit Farmer modal state
   const [editingFarmer, setEditingFarmer] = useState(null);
-  const [editForm, setEditForm] = useState({ name: '', mobile: '', address: '', milk_type: 'Cow' });
+  const [editForm, setEditForm] = useState({ name: '', name_mr: '', mobile: '', address: '', milk_type: 'Cow' });
 
   const openEditModal = (farmer) => {
     setEditingFarmer(farmer);
     setEditForm({
       name: farmer.name || '',
+      name_mr: farmer.name_mr || '',
       mobile: farmer.mobile || '',
       address: farmer.address || '',
       milk_type: farmer.milk_type || 'Cow'
@@ -189,6 +194,7 @@ function FarmerRegistration({
     }
     const success = await updateFarmer(editingFarmer.farmer_id, {
       name: editForm.name.trim(),
+      name_mr: editForm.name_mr.trim(),
       mobile: trimmedMobile,
       address: editForm.address.trim(),
       milk_type: editForm.milk_type
@@ -208,12 +214,52 @@ function FarmerRegistration({
       toast.error(isMarathi ? 'मोबाईल नंबर १० अंकी असावा' : 'Mobile must be exactly 10 digits');
       return;
     }
-    const success = await registerFarmer({ name, mobile, address, milk_type: milkType });
+    const success = await registerFarmer({ name, name_mr: nameMr, mobile, address, milk_type: milkType });
     if (success) {
       setName('');
+      setNameMr('');
       setMobile('');
       setAddress('');
       setMilkType('Cow');
+    }
+  };
+
+  const farmersMissingMarathi = farmers.filter(f => !f.name_mr || !f.name_mr.trim());
+
+  const handleAutoTranslateAll = async () => {
+    if (farmersMissingMarathi.length === 0 || translating) return;
+    setTranslating(true);
+    try {
+      const batchInput = farmersMissingMarathi.map(f => ({ farmer_id: f.farmer_id, name: f.name }));
+      const prompt = `Transliterate these Indian dairy farmer names from English into natural Marathi (Devanagari script).
+Return ONLY a valid JSON array of objects with "farmer_id" and "name_mr". Do not include any markdown or extra text.
+Input:
+${JSON.stringify(batchInput)}`;
+
+      const raw = await generateContent(prompt);
+      const jsonMatch = raw.match(/\[[\s\S]*\]/);
+      const parsed = JSON.parse(jsonMatch ? jsonMatch[0] : raw);
+      if (!Array.isArray(parsed)) throw new Error('Invalid AI response');
+
+      let updatedCount = 0;
+      for (const item of parsed) {
+        if (item?.farmer_id && item?.name_mr?.trim()) {
+          const ok = await updateFarmer(item.farmer_id, { name_mr: item.name_mr.trim() });
+          if (ok) updatedCount++;
+        }
+      }
+      if (updatedCount > 0) {
+        toast.success(
+          isMarathi
+            ? `${updatedCount} शेतकऱ्यांची मराठी नावे जतन केली!`
+            : `Saved Marathi names for ${updatedCount} farmers!`
+        );
+      }
+    } catch (err) {
+      console.error('Auto-translate farmers error:', err);
+      toast.error(isMarathi ? 'मराठी भाषांतर अयशस्वी झाले' : `Failed to translate names: ${err.message}`);
+    } finally {
+      setTranslating(false);
     }
   };
 
@@ -226,10 +272,14 @@ function FarmerRegistration({
     }
   };
 
-  const filteredFarmers = farmers.filter(f => 
-    f.name.toLowerCase().includes(searchQuery.toLowerCase()) || 
-    f.farmer_id.toLowerCase().includes(searchQuery.toLowerCase())
-  );
+  const filteredFarmers = farmers.filter(f => {
+    const q = searchQuery.toLowerCase();
+    return (
+      (f.name || '').toLowerCase().includes(q) ||
+      (f.name_mr || '').toLowerCase().includes(q) ||
+      (f.farmer_id || '').toLowerCase().includes(q)
+    );
+  });
 
   return (
     <div className="space-y-6">
@@ -238,16 +288,26 @@ function FarmerRegistration({
           <UserPlus className="w-5 h-5" />
           <span>{t('collection.farmerReg')}</span>
         </h3>
-        <form onSubmit={handleSubmit} className="grid grid-cols-1 md:grid-cols-4 gap-4 items-end">
+        <form onSubmit={handleSubmit} className="grid grid-cols-1 md:grid-cols-5 gap-4 items-end">
           <div>
             <label className="block text-xs font-semibold text-textSecondary mb-2">{t('collection.farmerName')} *</label>
             <input
               type="text"
               value={name}
               onChange={(e) => setName(e.target.value)}
-              placeholder={isMarathi ? 'नाव लिहा' : 'Enter name'}
+              placeholder={isMarathi ? 'English नाव' : 'Enter name'}
               className="w-full px-3 py-2 border border-black/[0.08] rounded-xl text-sm bg-background focus:outline-none focus:border-primary"
               required
+            />
+          </div>
+          <div>
+            <label className="block text-xs font-semibold text-textSecondary mb-2">{isMarathi ? 'मराठी नाव' : 'Marathi Name'}</label>
+            <input
+              type="text"
+              value={nameMr}
+              onChange={(e) => setNameMr(e.target.value)}
+              placeholder="उदा. बाळू यादव"
+              className="w-full px-3 py-2 border border-black/[0.08] rounded-xl text-sm bg-background focus:outline-none focus:border-primary"
             />
           </div>
           <div>
@@ -283,7 +343,7 @@ function FarmerRegistration({
               <option value="Mixed">{t('collection.mixed')}</option>
             </select>
           </div>
-          <div className="md:col-span-4 flex justify-end">
+          <div className="md:col-span-5 flex justify-end">
             <button
               type="submit"
               disabled={loading}
@@ -301,15 +361,31 @@ function FarmerRegistration({
           <h4 className="text-sm font-bold text-textPrimary uppercase tracking-wider">
             {isMarathi ? 'नोंदणीकृत शेतकरी यादी' : 'Registered Farmers Directory'}
           </h4>
-          <div className="relative w-full sm:w-64">
-            <Search className="absolute left-3 top-2.5 w-4 h-4 text-textSecondary" />
-            <input
-              type="text"
-              value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder={isMarathi ? 'नाव किंवा आयडी शोधा' : 'Search name or ID'}
-              className="w-full pl-9 pr-3 py-1.5 border border-black/[0.08] rounded-lg text-xs bg-background focus:outline-none focus:border-primary"
-            />
+          <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto">
+            {farmersMissingMarathi.length > 0 && (
+              <button
+                type="button"
+                onClick={handleAutoTranslateAll}
+                disabled={translating || loading}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 border border-primary/20 bg-primary/5 hover:bg-primary/10 text-primary rounded-lg text-xs font-semibold transition-all cursor-pointer disabled:opacity-50"
+                title={isMarathi ? 'सर्व शेतकऱ्यांची मराठी नावे आपोआप तयार करा' : 'Auto-generate Marathi names for all farmers'}
+              >
+                <Languages className="w-3.5 h-3.5" />
+                {translating
+                  ? (isMarathi ? 'भाषांतर करत आहे...' : 'Translating...')
+                  : (isMarathi ? `मराठी नावे जोडा (${farmersMissingMarathi.length})` : `Translate to Marathi (${farmersMissingMarathi.length})`)}
+              </button>
+            )}
+            <div className="relative flex-1 sm:w-64">
+              <Search className="absolute left-3 top-2.5 w-4 h-4 text-textSecondary" />
+              <input
+                type="text"
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                placeholder={isMarathi ? 'नाव किंवा आयडी शोधा' : 'Search name or ID'}
+                className="w-full pl-9 pr-3 py-1.5 border border-black/[0.08] rounded-lg text-xs bg-background focus:outline-none focus:border-primary"
+              />
+            </div>
           </div>
         </div>
 
@@ -329,7 +405,7 @@ function FarmerRegistration({
               {filteredFarmers.map((f) => (
                 <tr key={f.farmer_id} className="hover:bg-black/[0.01]">
                   <td className="py-3.5 px-4 font-mono font-medium text-textPrimary">{f.farmer_id}</td>
-                  <td className="py-3.5 px-4 font-semibold text-textPrimary">{f.name}</td>
+                  <td className="py-3.5 px-4 font-semibold text-textPrimary">{getFarmerDisplayName(f, isMarathi)}</td>
                   <td className="py-3.5 px-4 font-mono text-textSecondary">{f.mobile}</td>
                   <td className="py-3.5 px-4">
                     <span className="px-2.5 py-0.5 rounded-full text-[10px] font-semibold bg-primary/5 text-primary border border-primary/10">
@@ -410,9 +486,22 @@ function FarmerRegistration({
                   type="text"
                   value={editForm.name}
                   onChange={(e) => setEditForm(prev => ({ ...prev, name: e.target.value }))}
-                  placeholder={isMarathi ? 'नाव लिहा' : 'Enter name'}
+                  placeholder={isMarathi ? 'English नाव' : 'Enter name'}
                   className="w-full px-3 py-2 border border-black/[0.08] rounded-xl text-sm bg-background focus:outline-none focus:border-primary"
                   required
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold text-textSecondary mb-1.5">
+                  {isMarathi ? 'मराठी नाव' : 'Marathi Name'}
+                </label>
+                <input
+                  type="text"
+                  value={editForm.name_mr}
+                  onChange={(e) => setEditForm(prev => ({ ...prev, name_mr: e.target.value }))}
+                  placeholder="उदा. बाळू यादव"
+                  className="w-full px-3 py-2 border border-black/[0.08] rounded-xl text-sm bg-background focus:outline-none focus:border-primary"
                 />
               </div>
 
@@ -594,7 +683,7 @@ function MilkCollectionEntry({
                 <option value="">-- {isMarathi ? 'निवडा' : 'Select Name'} --</option>
                 {farmers.map(f => (
                   <option key={f.farmer_id} value={f.farmer_id}>
-                    {f.name}
+                    {getFarmerDisplayName(f, isMarathi)}
                   </option>
                 ))}
               </select>
@@ -743,9 +832,10 @@ function PaymentTracking({
   const filteredCols = collections.filter(c => {
     const statusMatch = filterStatus === 'All' || c.status === filterStatus;
     const farmer = farmers.find(f => f.farmer_id === c.farmer_id);
-    const farmerName = farmer?.name || c.farmer_name || '';
-    const nameMatch = farmerName.toLowerCase().includes(searchName.toLowerCase()) || 
-                      c.farmer_id.toLowerCase().includes(searchName.toLowerCase());
+    const q = searchName.toLowerCase();
+    const nameMatch = (farmer?.name || c.farmer_name || '').toLowerCase().includes(q) ||
+                      (farmer?.name_mr || '').toLowerCase().includes(q) ||
+                      c.farmer_id.toLowerCase().includes(q);
     return statusMatch && nameMatch;
   });
 
@@ -845,7 +935,7 @@ function PaymentTracking({
                   <tr key={c.entry_id} className="hover:bg-black/[0.01]">
                     <td className="py-3 px-4 font-mono text-textSecondary">{formatDate(c.date)}</td>
                     <td className="py-3 px-4">
-                      <p className="font-semibold text-textPrimary">{farmer?.name || c.farmer_name || 'Unknown Farmer'}</p>
+                      <p className="font-semibold text-textPrimary">{getFarmerDisplayName(farmer, isMarathi) || c.farmer_name || 'Unknown Farmer'}</p>
                       <p className="text-[10px] text-textSecondary font-mono">{c.farmer_id}</p>
                     </td>
                     <td className="py-3 px-4 font-mono font-medium">{c.quantity} L</td>
@@ -909,7 +999,7 @@ function PaymentTracking({
             <div className="text-xs text-textSecondary space-y-1">
               <p>
                 {isMarathi 
-                  ? `शेतकरी: ${farmers.find(f => f.farmer_id === modalEntry.farmer_id)?.name || modalEntry.farmer_name || 'Unknown'} (${modalEntry.farmer_id})`
+                  ? `शेतकरी: ${getFarmerDisplayName(farmers.find(f => f.farmer_id === modalEntry.farmer_id), true) || modalEntry.farmer_name || 'Unknown'} (${modalEntry.farmer_id})`
                   : `Farmer: ${farmers.find(f => f.farmer_id === modalEntry.farmer_id)?.name || modalEntry.farmer_name || 'Unknown'} (${modalEntry.farmer_id})`}
               </p>
               <p>
@@ -1127,7 +1217,7 @@ function DailyTransactions({
                   <tr key={c.entry_id} className="hover:bg-black/[0.01]">
                     <td className="py-3 px-4 font-mono text-textSecondary">{formatDate(c.date)}</td>
                     <td className="py-3 px-4">
-                      <p className="font-semibold text-textPrimary">{farmer?.name || c.farmer_name || 'Unknown Farmer'}</p>
+                      <p className="font-semibold text-textPrimary">{getFarmerDisplayName(farmer, isMarathi) || c.farmer_name || 'Unknown Farmer'}</p>
                       <p className="text-[10px] text-textSecondary font-mono">{c.farmer_id}</p>
                     </td>
                     <td className="py-3 px-4 font-mono font-medium">{c.quantity} L</td>
