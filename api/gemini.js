@@ -157,12 +157,17 @@ export default async function handler(req, res, deps = {}) {
         probeResult.status = 'model_not_found';
       }
 
-      // Optional live generateContent probe when ?probe=1
+      // Optional live generateContent probe when ?probe=1 (optionally ?model=...)
       if (req.query?.probe === '1') {
+        const probeModel = (req.query?.model && ALLOWED_GEMINI_MODELS.has(req.query.model))
+          ? req.query.model
+          : configuredModel;
+        probeResult.probeModel = probeModel;
+        const startMs = Date.now();
         const genCtrl = new AbortController();
-        const genTimeout = setTimeout(() => genCtrl.abort(), 12000);
+        const genTimeout = setTimeout(() => genCtrl.abort(), 20000);
         const genRes = await fetchImpl(
-          `https://generativelanguage.googleapis.com/v1beta/models/${configuredModel}:generateContent?key=${geminiApiKey}`,
+          `https://generativelanguage.googleapis.com/v1beta/models/${probeModel}:generateContent?key=${geminiApiKey}`,
           {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
@@ -174,6 +179,7 @@ export default async function handler(req, res, deps = {}) {
           }
         );
         clearTimeout(genTimeout);
+        probeResult.generateMs = Date.now() - startMs;
         probeResult.generateStatus = genRes.status;
         if (!genRes.ok) {
           const genErr = await genRes.json().catch(() => ({}));
