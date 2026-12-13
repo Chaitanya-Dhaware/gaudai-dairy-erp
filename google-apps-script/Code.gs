@@ -105,7 +105,587 @@ function doGet(e) {
  * HTTP POST Entry Point
  * Receives JSON requests from the authorized backend proxy.
  */
+var MUTATING_GAS_ACTIONS = {
+  registerFarmer: true,
+  updateFarmer: true,
+  deleteFarmer: true,
+  addMilkCollection: true,
+  markFarmerPaid: true,
+  addCustomer: true,
+  updateCustomer: true,
+  addProduct: true,
+  updateProduct: true,
+  deleteProduct: true,
+  addSale: true,
+  recordPayment: true,
+  recordRefund: true,
+  addExpense: true,
+  deleteExpense: true
+};
+
+function getOrCreateFinancialOpsSheet(ss) {
+  if (!ss) return null;
+  createSheetIfMissing(ss, "Financial_Operations", [
+    "op_id",
+    "event_id",
+    "op_type",
+    "entity_id",
+    "amount",
+    "status",
+    "details_json",
+    "created_at",
+    "completed_at"
+  ]);
+  return ss.getSheetByName("Financial_Operations");
+}
+
+function findFinancialOp(ss, opId) {
+  if (!ss || !opId) return null;
+  var sheet = getOrCreateFinancialOpsSheet(ss);
+  var idx = findRowByColumnValue(sheet, 0, opId);
+  if (idx === -1) return null;
+  var row = sheet.getDataRange().getValues()[idx];
+  var details = {};
+  try {
+    if (row[6]) details = JSON.parse(row[6]);
+  } catch (e) {}
+  return {
+    rowNum: idx + 1,
+    op_id: String(row[0] || ""),
+    event_id: String(row[1] || ""),
+    op_type: String(row[2] || ""),
+    entity_id: String(row[3] || ""),
+    amount: parseSafeFloat(row[4]),
+    status: String(row[5] || ""),
+    details: details
+  };
+}
+
+function appendFinancialOp(ss, op) {
+  var sheet = getOrCreateFinancialOpsSheet(ss);
+  if (!sheet || !op || !op.op_id) return;
+  if (findRowByColumnValue(sheet, 0, op.op_id) !== -1) return;
+  sheet.appendRow([
+    String(op.op_id),
+    String(op.event_id || ""),
+    String(op.op_type || ""),
+    String(op.entity_id || ""),
+    parseSafeFloat(op.amount),
+    String(op.status || "PLANNED"),
+    JSON.stringify(op.details || {}),
+    new Date().toISOString(),
+    op.status === "COMPLETED" ? new Date().toISOString() : ""
+  ]);
+}
+
+function markFinancialOpCompleted(ss, opId) {
+  if (!ss || !opId) return;
+  var sheet = getOrCreateFinancialOpsSheet(ss);
+  var idx = findRowByColumnValue(sheet, 0, opId);
+  if (idx === -1) return;
+  sheet.getRange(idx + 1, 6).setValue("COMPLETED");
+  sheet.getRange(idx + 1, 9).setValue(new Date().toISOString());
+}
+
+function setFarmerDueValue(ss, farmerId, targetDue) {
+  if (!ss || !farmerId) return;
+  var farmSheet = ss.getSheetByName("Farmers");
+  var farmRows = farmSheet ? farmSheet.getDataRange().getValues() : [];
+  var roundedDue = Math.round(Math.max(0, parseSafeFloat(targetDue)) * 100) / 100;
+  for (var j = 1; j < farmRows.length; j++) {
+    if (String(farmRows[j][0]) === String(farmerId)) {
+      farmSheet.getRange(j + 1, 6).setValue(roundedDue);
+      farmSheet.getRange(j + 1, 8).setValue(roundedDue <= 0 ? "\u2705 Paid" : "\u23f3 Pending");
+      return;
+    }
+  }
+}
+
+function getFarmerCurrentDue(ss, farmerId) {
+  if (!ss || !farmerId) return 0;
+  var farmSheet = ss.getSheetByName("Farmers");
+  var farmRows = farmSheet ? farmSheet.getDataRange().getValues() : [];
+  for (var j = 1; j < farmRows.length; j++) {
+    if (String(farmRows[j][0]) === String(farmerId)) {
+      return Math.max(0, parseSafeFloat(farmRows[j][5]));
+    }
+  }
+  return 0;
+}
+
+function setCustomerDueValue(ss, customerId, targetDue) {
+  if (!ss || !customerId) return;
+  var custSheet = ss.getSheetByName("Customers");
+  var custRows = custSheet ? custSheet.getDataRange().getValues() : [];
+  var roundedDue = Math.round(Math.max(0, parseSafeFloat(targetDue)) * 100) / 100;
+  for (var j = 1; j < custRows.length; j++) {
+    if (String(custRows[j][0]) === String(customerId)) {
+      custSheet.getRange(j + 1, 6).setValue(roundedDue);
+      return;
+    }
+  }
+}
+
+function getCustomerCurrentDue(ss, customerId) {
+  if (!ss || !customerId) return 0;
+  var custSheet = ss.getSheetByName("Customers");
+  var custRows = custSheet ? custSheet.getDataRange().getValues() : [];
+  for (var j = 1; j < custRows.length; j++) {
+    if (String(custRows[j][0]) === String(customerId)) {
+      return Math.max(0, parseSafeFloat(custRows[j][5]));
+    }
+  }
+  return 0;
+}
+
+function reconcileFarmerDue(ss, farmerId) {
+  if (!ss || !farmerId) return null;
+  var colSheet = ss.getSheetByName("Milk_Collections");
+  var colRows = colSheet ? colSheet.getDataRange().getValues() : [];
+  var sumOpenDue = 0;
+  for (var i = 1; i < colRows.length; i++) {
+    if (String(colRows[i][2]) === String(farmerId)) {
+      sumOpenDue += Math.max(0, parseSafeFloat(colRows[i][11]));
+    }
+  }
+  sumOpenDue = Math.round(sumOpenDue * 100) / 100;
+  var currentDue = getFarmerCurrentDue(ss, farmerId);
+  return {
+    farmer_id: farmerId,
+    current_due: currentDue,
+    ledger_open_due: sumOpenDue,
+    discrepancy: Math.round((currentDue - sumOpenDue) * 100) / 100,
+    has_discrepancy: Math.abs(currentDue - sumOpenDue) > 0.001
+  };
+}
+
+function reconcileCustomerDue(ss, customerId) {
+  if (!ss || !customerId) return null;
+  var salesSheet = ss.getSheetByName("Sales");
+  var salesRows = salesSheet ? salesSheet.getDataRange().getValues() : [];
+  var sumOpenDue = 0;
+  for (var i = 1; i < salesRows.length; i++) {
+    if (String(salesRows[i][1]) === String(customerId)) {
+      sumOpenDue += Math.max(0, parseSafeFloat(salesRows[i][6]));
+    }
+  }
+  sumOpenDue = Math.round(sumOpenDue * 100) / 100;
+  var currentDue = getCustomerCurrentDue(ss, customerId);
+  return {
+    customer_id: customerId,
+    current_due: currentDue,
+    ledger_open_due: sumOpenDue,
+    discrepancy: Math.round((currentDue - sumOpenDue) * 100) / 100,
+    has_discrepancy: Math.abs(currentDue - sumOpenDue) > 0.001
+  };
+}
+
+function reconcileAllBalances() {
+  var discrepancies = [];
+  var farmersChecked = 0;
+  var customersChecked = 0;
+  var opsRecovered = 0;
+
+  if (CONFIG.COLLECTION_DB_ID) {
+    var colSS = SpreadsheetApp.openById(CONFIG.COLLECTION_DB_ID);
+    var colOpsSheet = getOrCreateFinancialOpsSheet(colSS);
+    var colOpsRows = colOpsSheet ? colOpsSheet.getDataRange().getValues() : [];
+    for (var opI = 1; opI < colOpsRows.length; opI++) {
+      if (String(colOpsRows[opI][5]) === "PLANNED") {
+        var fOpDetails = {};
+        try { if (colOpsRows[opI][6]) fOpDetails = JSON.parse(colOpsRows[opI][6]); } catch (e) {}
+        if (fOpDetails && fOpDetails.target_farmer_due !== undefined && colOpsRows[opI][3]) {
+          setFarmerDueValue(colSS, String(colOpsRows[opI][3]), fOpDetails.target_farmer_due);
+          markFinancialOpCompleted(colSS, String(colOpsRows[opI][0]));
+          opsRecovered++;
+        }
+      }
+    }
+
+    var farmSheet = colSS.getSheetByName("Farmers");
+    var farmRows = farmSheet ? farmSheet.getDataRange().getValues() : [];
+    for (var i = 1; i < farmRows.length; i++) {
+      var fid = String(farmRows[i][0] || "");
+      if (!fid) continue;
+      farmersChecked++;
+      var fRes = reconcileFarmerDue(colSS, fid);
+      if (fRes && fRes.has_discrepancy) {
+        discrepancies.push({
+          type: "farmer",
+          id: fid,
+          current_due: fRes.current_due,
+          ledger_open_due: fRes.ledger_open_due,
+          discrepancy: fRes.discrepancy,
+          needs_manual_review: true
+        });
+      }
+    }
+  }
+
+  if (CONFIG.CUSTOMER_DB_ID) {
+    var custSS = SpreadsheetApp.openById(CONFIG.CUSTOMER_DB_ID);
+    var custOpsSheet = getOrCreateFinancialOpsSheet(custSS);
+    var custOpsRows = custOpsSheet ? custOpsSheet.getDataRange().getValues() : [];
+    for (var opJ = 1; opJ < custOpsRows.length; opJ++) {
+      if (String(custOpsRows[opJ][5]) === "PLANNED") {
+        var cOpDetails = {};
+        try { if (custOpsRows[opJ][6]) cOpDetails = JSON.parse(custOpsRows[opJ][6]); } catch (e) {}
+        if (cOpDetails && cOpDetails.target_customer_due !== undefined && custOpsRows[opJ][3]) {
+          setCustomerDueValue(custSS, String(custOpsRows[opJ][3]), cOpDetails.target_customer_due);
+          markFinancialOpCompleted(custSS, String(custOpsRows[opJ][0]));
+          opsRecovered++;
+        }
+      }
+    }
+
+    var custSheet = custSS.getSheetByName("Customers");
+    var custRows = custSheet ? custSheet.getDataRange().getValues() : [];
+    for (var j = 1; j < custRows.length; j++) {
+      var cid = String(custRows[j][0] || "");
+      if (!cid) continue;
+      customersChecked++;
+      var cRes = reconcileCustomerDue(custSS, cid);
+      if (cRes && cRes.has_discrepancy) {
+        discrepancies.push({
+          type: "customer",
+          id: cid,
+          current_due: cRes.current_due,
+          ledger_open_due: cRes.ledger_open_due,
+          discrepancy: cRes.discrepancy,
+          needs_manual_review: true
+        });
+      }
+    }
+  }
+
+  return {
+    success: true,
+    data: {
+      farmers_checked: farmersChecked,
+      customers_checked: customersChecked,
+      ops_recovered: opsRecovered,
+      discrepancies: discrepancies
+    }
+  };
+}
+
+function findRowByColumnValue(sheet, colIndex, targetValue) {
+  if (!sheet || targetValue === undefined || targetValue === null || targetValue === "") return -1;
+  var rows = sheet.getDataRange().getValues();
+  var targetStr = String(targetValue);
+  for (var i = 1; i < rows.length; i++) {
+    if (String(rows[i][colIndex]) === targetStr) {
+      return i;
+    }
+  }
+  return -1;
+}
+
+function canonicalizeGasValue(val) {
+  if (val === null || val === undefined) return null;
+  if (Array.isArray(val)) {
+    return val.map(canonicalizeGasValue);
+  }
+  if (typeof val === 'object') {
+    var sorted = {};
+    var keys = Object.keys(val).sort();
+    for (var i = 0; i < keys.length; i++) {
+      var k = keys[i];
+      if (val[k] !== undefined) {
+        sorted[k] = canonicalizeGasValue(val[k]);
+      }
+    }
+    return sorted;
+  }
+  return val;
+}
+
+function computeGasRequestHash(action, requestData) {
+  var filtered = {};
+  for (var k in requestData) {
+    if (!Object.prototype.hasOwnProperty.call(requestData, k)) continue;
+    if (k === 'secret' || k === 'event_id' || k === 'idempotencyKey') continue;
+    filtered[k] = requestData[k];
+  }
+  var canonical = JSON.stringify({ action: action, body: canonicalizeGasValue(filtered) });
+  var bytes = Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, canonical);
+  var hex = [];
+  for (var i = 0; i < bytes.length; i++) {
+    var b = bytes[i] < 0 ? bytes[i] + 256 : bytes[i];
+    hex.push(('0' + b.toString(16)).slice(-2));
+  }
+  return hex.join('');
+}
+
+function getOrCreateProcessedEventsSheet() {
+  if (!CONFIG.MASTER_DB_ID) return null;
+  var ssMaster = SpreadsheetApp.openById(CONFIG.MASTER_DB_ID);
+  createSheetIfMissing(ssMaster, "Processed_Events", [
+    "event_id",
+    "gas_action",
+    "aggregate_id",
+    "processed_at",
+    "response_json",
+    "request_hash"
+  ]);
+  return ssMaster.getSheetByName("Processed_Events");
+}
+
+function findProcessedEvent(eventId) {
+  if (!eventId) return null;
+  var cacheKey = "evt_" + String(eventId);
+  try {
+    var cache = CacheService.getScriptCache();
+    var cached = cache.get(cacheKey);
+    if (cached !== null) {
+      var parsedCache = JSON.parse(cached);
+      if (parsedCache && typeof parsedCache === 'object' && Object.prototype.hasOwnProperty.call(parsedCache, 'request_hash')) {
+        return { found: true, data: parsedCache.data, gas_action: parsedCache.gas_action || "", request_hash: parsedCache.request_hash || "" };
+      }
+      return { found: true, data: parsedCache, gas_action: "", request_hash: "" };
+    }
+  } catch (cacheErr) {}
+
+  var sheet = getOrCreateProcessedEventsSheet();
+  if (!sheet) {
+    throw new Error("Processed_Events sheet is unavailable.");
+  }
+
+  var rows = sheet.getDataRange().getValues();
+  for (var i = rows.length - 1; i >= 1; i--) {
+    if (String(rows[i][0]) === String(eventId)) {
+      var parsedData = null;
+      try {
+        if (rows[i][4]) parsedData = JSON.parse(rows[i][4]);
+      } catch (parseErr) {}
+      var gasAction = String(rows[i][1] || "");
+      var reqHash = String(rows[i][5] || "");
+      try {
+        CacheService.getScriptCache().put(cacheKey, JSON.stringify({
+          data: parsedData,
+          gas_action: gasAction,
+          request_hash: reqHash
+        }), 21600);
+      } catch (cachePutErr) {}
+      return { found: true, data: parsedData, gas_action: gasAction, request_hash: reqHash };
+    }
+  }
+  return null;
+}
+
+function recordProcessedEvent(eventId, gasAction, aggregateId, responseData, requestHash) {
+  if (!eventId) return;
+  var serialized = JSON.stringify(responseData !== undefined ? responseData : null);
+  var sheet = getOrCreateProcessedEventsSheet();
+  if (!sheet) {
+    throw new Error("Processed_Events sheet is unavailable.");
+  }
+  sheet.appendRow([
+    String(eventId),
+    String(gasAction || ""),
+    String(aggregateId || ""),
+    new Date().toISOString(),
+    serialized,
+    String(requestHash || "")
+  ]);
+  try {
+    CacheService.getScriptCache().put("evt_" + String(eventId), JSON.stringify({
+      data: responseData !== undefined ? responseData : null,
+      gas_action: String(gasAction || ""),
+      request_hash: String(requestHash || "")
+    }), 21600);
+  } catch (cacheErr) {}
+}
+
+function extractAggregateId(requestData, result) {
+  var d = (result && result.data) ? result.data : {};
+  return (
+    requestData.aggregate_id ||
+    d.entry_id ||
+    d.bill_id ||
+    d.refund_id ||
+    d.payment_id ||
+    d.farmer_id ||
+    d.customer_id ||
+    d.product_id ||
+    d.expense_id ||
+    requestData.entryId ||
+    requestData.entry_id ||
+    requestData.bill_id ||
+    requestData.refund_id ||
+    requestData.payment_id ||
+    requestData.farmer_id ||
+    requestData.customer_id ||
+    requestData.product_id ||
+    requestData.expense_id ||
+    ""
+  );
+}
+
+function getOperationCheckpoints(eventId) {
+  if (!eventId) return {};
+  try {
+    var raw = PropertiesService.getScriptProperties().getProperty("chk_" + String(eventId));
+    return raw ? JSON.parse(raw) : {};
+  } catch (e) {
+    return {};
+  }
+}
+
+function hasStepCompleted(eventId, stepName) {
+  if (!eventId) return false;
+  var chk = getOperationCheckpoints(eventId);
+  return chk[stepName] === true;
+}
+
+function getCheckpointValue(eventId, key) {
+  if (!eventId) return undefined;
+  var chk = getOperationCheckpoints(eventId);
+  return chk[key];
+}
+
+function markStepCompleted(eventId, stepName, extraMap) {
+  if (!eventId) return;
+  try {
+    var props = PropertiesService.getScriptProperties();
+    var chk = getOperationCheckpoints(eventId);
+    chk[stepName] = true;
+    if (extraMap && typeof extraMap === 'object') {
+      for (var k in extraMap) {
+        if (Object.prototype.hasOwnProperty.call(extraMap, k)) {
+          chk[k] = extraMap[k];
+        }
+      }
+    }
+    props.setProperty("chk_" + String(eventId), JSON.stringify(chk));
+  } catch (e) {}
+}
+
+function clearOperationCheckpoints(eventId) {
+  if (!eventId) return;
+  try {
+    var props = PropertiesService.getScriptProperties();
+    if (typeof props.deleteProperty === 'function') {
+      props.deleteProperty("chk_" + String(eventId));
+    } else {
+      props.setProperty("chk_" + String(eventId), "");
+    }
+  } catch (e) {}
+}
+
+function executeWithIdempotency(action, requestData, runner) {
+  var eventId = requestData.event_id || requestData.idempotencyKey || null;
+  if (!eventId || !MUTATING_GAS_ACTIONS[action]) {
+    return runner(null);
+  }
+
+  var lock = LockService.getScriptLock();
+  if (!lock.tryLock(10000)) {
+    return {
+      success: false,
+      deduplicated: false,
+      retryable: true,
+      event_id: eventId,
+      error: "Concurrent lock timeout. Please retry."
+    };
+  }
+
+  try {
+    var requestHash = computeGasRequestHash(action, requestData);
+    var existing;
+    try {
+      existing = findProcessedEvent(eventId);
+    } catch (lookupErr) {
+      logErrorToSheets("Processed_Events lookup failed for " + eventId + ": " + lookupErr.toString());
+      return {
+        success: false,
+        deduplicated: false,
+        retryable: true,
+        event_id: eventId,
+        error: "Idempotency lookup failed. Please retry."
+      };
+    }
+
+    if (existing && existing.found) {
+      var actionMismatch = existing.gas_action && existing.gas_action !== action;
+      var hashMismatch = existing.request_hash && existing.request_hash !== requestHash;
+      if (actionMismatch || hashMismatch) {
+        return {
+          success: false,
+          deduplicated: false,
+          retryable: false,
+          event_id: eventId,
+          error: "Idempotency conflict: event_id reused with different action or payload."
+        };
+      }
+      return {
+        success: true,
+        deduplicated: true,
+        event_id: eventId,
+        action: action,
+        data: existing.data,
+        message: "Event already processed."
+      };
+    }
+
+    var result;
+    try {
+      result = runner(eventId);
+    } catch (execErr) {
+      logErrorToSheets("Action " + action + " failed for " + eventId + ": " + execErr.toString());
+      return {
+        success: false,
+        deduplicated: false,
+        retryable: true,
+        event_id: eventId,
+        error: execErr.message || execErr.toString()
+      };
+    }
+
+    if (!result || result.success !== true) {
+      return {
+        success: false,
+        deduplicated: false,
+        retryable: result && result.retryable !== undefined ? result.retryable : true,
+        event_id: eventId,
+        error: (result && result.error) || "Operation failed."
+      };
+    }
+
+    var aggregateId = extractAggregateId(requestData, result);
+    try {
+      recordProcessedEvent(eventId, action, aggregateId, result.data || null, requestHash);
+      clearOperationCheckpoints(eventId);
+    } catch (recordErr) {
+      logErrorToSheets("Processed_Events write failed for " + eventId + ": " + recordErr.toString());
+      return {
+        success: false,
+        deduplicated: false,
+        retryable: true,
+        event_id: eventId,
+        error: "Business write completed, but failed to record Processed_Events. Safe to retry."
+      };
+    }
+
+    var finalResult = {};
+    for (var k in result) {
+      if (Object.prototype.hasOwnProperty.call(result, k)) {
+        finalResult[k] = result[k];
+      }
+    }
+    finalResult.success = true;
+    finalResult.deduplicated = false;
+    finalResult.event_id = eventId;
+    return finalResult;
+  } finally {
+    try {
+      lock.releaseLock();
+    } catch (unlockErr) {}
+  }
+}
+
 function doPost(e) {
+  var response = {};
   try {
     if (!e || !e.postData || !e.postData.contents) {
       return ContentService.createTextOutput(JSON.stringify({
@@ -164,136 +744,118 @@ function doPost(e) {
       }
     }
 
-    var result;
-    switch (action) {
+    var result = executeWithIdempotency(action, requestData, function(activeEventId) {
+      switch (action) {
       // --- BATCH LOADING ---
       case 'batchLoadData':
-        result = batchLoadData();
-        break;
+        return batchLoadData();
       case 'importBackupData':
-        result = importBackupData(requestData);
-        break;
+        return importBackupData(requestData);
       case 'getSpreadsheetTabUrl':
-        result = getSpreadsheetTabUrl(requestData);
-        break;
+        return getSpreadsheetTabUrl(requestData);
       case 'clearTransactions':
-        result = clearTransactions(requestData);
-        break;
+        return clearTransactions(requestData);
 
       // --- DAILY ARCHIVE ACTIONS ---
       case 'archivePreviousDayData':
-        result = archivePreviousDayData();
-        break;
+        return archivePreviousDayData();
       case 'archiveSpecificDate':
-        result = archiveSpecificDate(requestData);
-        break;
+        return archiveSpecificDate(requestData);
       case 'setupDailyArchiveTrigger':
-        result = setupDailyArchiveTrigger();
-        break;
+        return setupDailyArchiveTrigger();
       case 'getArchiveStatus':
-        result = getArchiveStatus();
-        break;
+        return getArchiveStatus();
 
       // --- DAILY SPREADSHEET MANAGEMENT ---
       case 'getDailySpreadsheetAdmin':
-        result = getDailySpreadsheetAdmin(requestData);
-        break;
+        return getDailySpreadsheetAdmin(requestData);
       case 'getDailySpreadsheetInfo':
-        result = getDailySpreadsheetInfo(requestData);
-        break;
+        return getDailySpreadsheetInfo(requestData);
       case 'resyncDailySpreadsheet':
-        result = resyncDailySpreadsheet(requestData);
-        break;
+        return resyncDailySpreadsheet(requestData);
       case 'verifyDailySpreadsheet':
-        result = verifyDailySpreadsheet(requestData);
-        break;
+        return verifyDailySpreadsheet(requestData);
       case 'migrateToDailySpreadsheets':
-        result = migrateToDailySpreadsheets(requestData);
-        break;
+        return migrateToDailySpreadsheets(requestData);
       case 'prepareDailySpreadsheet':
-        result = prepareDailySpreadsheet();
-        break;
+        return prepareDailySpreadsheet();
 
       // --- COLLECTION DB ACTIONS ---
       case 'registerFarmer':
-        result = registerFarmer(requestData);
-        break;
+        return registerFarmer(requestData);
+      case 'updateFarmer':
+        return updateFarmer(requestData);
       case 'deleteFarmer':
-        result = deleteFarmer(requestData);
-        break;
+        return deleteFarmer(requestData);
       case 'getFarmerList':
-        result = getFarmerList();
-        break;
+        return getFarmerList();
       case 'addMilkCollection':
-        result = addMilkCollection(requestData);
-        break;
+        return addMilkCollection(requestData, activeEventId);
       case 'getCollectionEntries':
-        result = getCollectionEntries();
-        break;
+        return getCollectionEntries();
       case 'markFarmerPaid':
-        result = markFarmerPaid(requestData.entryId, requestData.amount);
-        break;
+        return markFarmerPaid(
+          requestData.entryId || requestData.entry_id,
+          requestData.amount,
+          requestData.payment_id || requestData.event_id || requestData.idempotencyKey,
+          activeEventId
+        );
 
       // --- CUSTOMER DB ACTIONS ---
       case 'addCustomer':
-        result = addCustomer(requestData);
-        break;
+        return addCustomer(requestData);
+      case 'updateCustomer':
+        return updateCustomer(requestData);
       case 'getCustomerList':
-        result = getCustomerList();
-        break;
+        return getCustomerList();
       case 'getProductList':
-        result = getProductList();
-        break;
+        return getProductList();
       case 'addProduct':
-        result = addProduct(requestData);
-        break;
+        return addProduct(requestData);
       case 'updateProduct':
-        result = updateProduct(requestData.product_id, requestData.data, requestData.new_product_id);
-        break;
+        return updateProduct(requestData.product_id, requestData.data || requestData, requestData.new_product_id);
       case 'deleteProduct':
-        result = deleteProduct(requestData.product_id);
-        break;
+        return deleteProduct(requestData.product_id);
       case 'addSale':
-        result = addSale(requestData);
-        break;
+        return addSale(requestData, activeEventId);
       case 'recordPayment':
-        result = recordPayment(requestData.customer_id, requestData.amount, requestData.payment_id);
-        break;
+        return recordPayment(
+          requestData.customer_id,
+          requestData.amount,
+          requestData.payment_id || requestData.event_id || requestData.idempotencyKey,
+          activeEventId
+        );
+      case 'recordRefund':
+        return recordRefund(requestData, activeEventId);
+      case 'reconcileBalances':
+        return reconcileAllBalances();
       case 'getSalesHistory':
-        result = getSalesHistory();
-        break;
+        return getSalesHistory();
 
       // --- EXPENSE DB ACTIONS ---
       case 'addExpense':
-        result = addExpense(requestData);
-        break;
+        return addExpense(requestData);
       case 'getExpenses':
-        result = getExpenses();
-        break;
+        return getExpenses();
       case 'deleteExpense':
-        result = deleteExpense(requestData.expense_id);
-        break;
+        return deleteExpense(requestData.expense_id);
 
       // --- MASTER ACCOUNTS ACTIONS ---
       case 'getMasterFinancialSummary':
-        result = getMasterFinancialSummary();
-        break;
+        return getMasterFinancialSummary();
       case 'getCashFlowStatement':
-        result = getCashFlowStatement();
-        break;
+        return getCashFlowStatement();
 
       // --- SETTINGS CONFIGS ---
       case 'getSettings':
-        result = { success: true, data: getSettingsTable() };
-        break;
+        return { success: true, data: getSettingsTable() };
       case 'updateSettings':
-        result = updateSettingsTable(requestData);
-        break;
+        return updateSettingsTable(requestData);
 
       default:
-        result = { success: false, error: "Action not recognized." };
-        break;
-    }
+        return { success: false, retryable: false, error: "Action not recognized." };
+      }
+    });
 
     response = result;
   } catch (error) {
@@ -332,6 +894,7 @@ function autoSetupSheets() {
       var ssMaster = SpreadsheetApp.openById(CONFIG.MASTER_DB_ID);
       createSheetIfMissing(ssMaster, "Settings", ["key", "value"]);
       createSheetIfMissing(ssMaster, "Error_Logs", ["timestamp", "message"]);
+      createSheetIfMissing(ssMaster, "Processed_Events", ["event_id", "gas_action", "aggregate_id", "processed_at", "response_json", "request_hash"]);
       
       // Seed default settings row if Settings is empty
       var settingsSheet = ssMaster.getSheetByName("Settings");
@@ -390,6 +953,7 @@ function autoSetupSheets() {
       createSheetIfMissing(ss, "Farmers", ["farmer_id", "name", "mobile", "address", "milk_type", "current_due", "created_at"]);
       createSheetIfMissing(ss, "Milk_Collections", ["entry_id", "farmer_name", "farmer_id", "date", "milk_type", "quantity", "fat", "snf", "calculated_rate", "total_amount", "paid_amount", "due_amount", "status", "timestamp"]);
       createSheetIfMissing(ss, "Payments", ["payment_id", "farmer_id", "farmer_name", "amount", "date", "notes", "timestamp"]);
+      createSheetIfMissing(ss, "Financial_Operations", ["op_id", "event_id", "op_type", "entity_id", "amount", "status", "details_json", "created_at", "completed_at"]);
       
       var defaultSheet = ss.getSheetByName("Sheet1");
       if (defaultSheet && ss.getSheets().length > 1) {
@@ -430,6 +994,8 @@ function autoSetupSheets() {
 
       createSheetIfMissing(ss, "Sales", ["bill_id", "customer_id", "customer_name", "date", "total_amount", "paid_amount", "due_amount", "status", "timestamp"]);
       createSheetIfMissing(ss, "Payments", ["payment_id", "customer_id", "customer_name", "amount", "date", "timestamp"]);
+      createSheetIfMissing(ss, "Refunds", ["refund_id", "payment_id", "customer_id", "amount", "refund_method", "external_reference", "status", "confirmed_at", "notes"]);
+      createSheetIfMissing(ss, "Financial_Operations", ["op_id", "event_id", "op_type", "entity_id", "amount", "status", "details_json", "created_at", "completed_at"]);
       
       var defaultSheet = ss.getSheetByName("Sheet1");
       if (defaultSheet && ss.getSheets().length > 1) {
@@ -1180,6 +1746,14 @@ function registerFarmer(data) {
   var sheet = ss.getSheetByName("Farmers");
   // Ensure payment_status column exists on existing sheet
   ensureFarmerStatusColumn(ss);
+  if (data.farmer_id && findRowByColumnValue(sheet, 0, data.farmer_id) !== -1) {
+    return {
+      success: true,
+      recovered: true,
+      message: "Farmer already registered",
+      data: { farmer_id: data.farmer_id }
+    };
+  }
   var rows = sheet.getDataRange().getValues();
   var maxId = 0;
   for (var i = 1; i < rows.length; i++) {
@@ -1208,6 +1782,32 @@ function registerFarmer(data) {
   return { success: true, message: "Farmer registered successfully", data: { farmer_id: farmerId } };
 }
 
+function updateFarmer(data) {
+  var ss = SpreadsheetApp.openById(CONFIG.COLLECTION_DB_ID);
+  var sheet = ss.getSheetByName("Farmers");
+  var farmerId = data.farmer_id;
+  var updates = data.data || data;
+  var rows = sheet.getDataRange().getValues();
+  for (var i = 1; i < rows.length; i++) {
+    if (String(rows[i][0]) === String(farmerId)) {
+      if (updates.hasOwnProperty('name') && updates.name !== undefined) {
+        sheet.getRange(i + 1, 2).setValue(updates.name);
+      }
+      if (updates.hasOwnProperty('mobile') && updates.mobile !== undefined) {
+        sheet.getRange(i + 1, 3).setValue(updates.mobile);
+      }
+      if (updates.hasOwnProperty('address') && updates.address !== undefined) {
+        sheet.getRange(i + 1, 4).setValue(updates.address);
+      }
+      if (updates.hasOwnProperty('milk_type') && updates.milk_type !== undefined) {
+        sheet.getRange(i + 1, 5).setValue(updates.milk_type);
+      }
+      return { success: true, message: "Farmer updated", data: { farmer_id: farmerId } };
+    }
+  }
+  return { success: false, retryable: false, error: "Farmer not found." };
+}
+
 function getFarmerList() {
   var ss = SpreadsheetApp.openById(CONFIG.COLLECTION_DB_ID);
   // NOTE: ensureFarmerStatusColumn removed from hot path — run via runManualMigration() instead
@@ -1230,7 +1830,7 @@ function getFarmerList() {
   return { success: true, data: list };
 }
 
-function addMilkCollection(data) {
+function addMilkCollection(data, eventId) {
   var ss = SpreadsheetApp.openById(CONFIG.COLLECTION_DB_ID);
   var colSheet = ss.getSheetByName("Milk_Collections");
 
@@ -1248,29 +1848,60 @@ function addMilkCollection(data) {
   // Time only in IST
   var timeOnly = Utilities.formatDate(new Date(), "Asia/Kolkata", "hh:mm a");
 
-  // Generate/receive entry_id
+  // Generate/receive deterministic entry_id and operation ID
   var entryId = data.entry_id || ("E" + Date.now());
+  var opId = eventId ? (String(eventId) + ":addMilkCollection") : entryId;
+  var recovered = false;
 
-  var rowData = [
-    entryId,
-    farmerName,
-    data.farmer_id,
-    data.date,
-    data.milk_type,
-    qty,
-    fatVal,
-    parseSafeFloat(data.snf) || 8.5,
-    rateVal,
-    totalVal,
-    paidVal,
-    dueVal,
-    status,
-    timeOnly
-  ];
+  // Step 1: Plan target_farmer_due in Financial_Operations BEFORE mutating sheets (preserves opening balances)
+  var existingOp = findFinancialOp(ss, opId);
+  var targetFarmerDue;
+  if (existingOp && existingOp.details && existingOp.details.target_farmer_due !== undefined) {
+    targetFarmerDue = existingOp.details.target_farmer_due;
+    recovered = true;
+  } else {
+    var farmerDueBefore = getFarmerCurrentDue(ss, data.farmer_id);
+    targetFarmerDue = Math.round(Math.max(0, farmerDueBefore + dueVal) * 100) / 100;
+    appendFinancialOp(ss, {
+      op_id: opId,
+      event_id: eventId || "",
+      op_type: "addMilkCollection",
+      entity_id: data.farmer_id,
+      amount: totalVal,
+      status: "PLANNED",
+      details: {
+        entry_id: entryId,
+        due_amount: dueVal,
+        paid_amount: paidVal,
+        target_farmer_due: targetFarmerDue
+      }
+    });
+  }
 
-  colSheet.appendRow(rowData);
+  // Step 2: Append collection row (idempotent by entry_id in Milk_Collections)
+  if (data.entry_id && findRowByColumnValue(colSheet, 0, data.entry_id) !== -1) {
+    recovered = true;
+  } else {
+    var rowData = [
+      entryId,
+      farmerName,
+      data.farmer_id,
+      data.date,
+      data.milk_type,
+      qty,
+      fatVal,
+      parseSafeFloat(data.snf) || 8.5,
+      rateVal,
+      totalVal,
+      paidVal,
+      dueVal,
+      status,
+      timeOnly
+    ];
+    colSheet.appendRow(rowData);
+  }
 
-  // Sync to daily spreadsheet (non-blocking)
+  // Step 3: Sync to daily spreadsheet (syncCollectionToDaily is idempotent by entry_id)
   try {
     syncCollectionToDaily({
       entry_id: entryId,
@@ -1292,45 +1923,46 @@ function addMilkCollection(data) {
     logErrorToSheets("Daily spreadsheet sync error (addMilkCollection): " + dailyErr.toString());
   }
 
-  // Update farmer current_due and payment_status
-  var farmSheet = ss.getSheetByName("Farmers");
-  var farmData = farmSheet.getDataRange().getValues();
-  for (var i = 1; i < farmData.length; i++) {
-    if (farmData[i][0] === data.farmer_id) {
-      var currentDue = Math.max(0, parseSafeFloat(farmData[i][5]) + dueVal);
-      farmSheet.getRange(i + 1, 6).setValue(currentDue);
-      farmSheet.getRange(i + 1, 8).setValue(currentDue <= 0 ? "\u2705 Paid" : "\u23f3 Pending");
-      break;
-    }
-  }
+  // Step 4: Idempotent target-state balance write (preserves opening balances & manual adjustments)
+  setFarmerDueValue(ss, data.farmer_id, targetFarmerDue);
 
-  // Log initial payment to Payments sheet if paid amount > 0
+  // Step 5: Log initial payment to Payments sheet if paid amount > 0 (idempotent by PAY-<entryId>)
   if (paidVal > 0) {
     try {
       var paySheet = ss.getSheetByName("Payments");
       if (paySheet) {
-        paySheet.appendRow([
-          "PAY-" + Date.now(),
-          data.farmer_id,
-          farmerName,
-          paidVal,
-          data.date || new Date().toISOString().split('T')[0],
-          "Initial payment from " + farmerName + " on " + data.date,
-          timeOnly
-        ]);
+        var initPayId = data.entry_id ? ("PAY-" + data.entry_id) : ("PAY-" + Date.now());
+        if (findRowByColumnValue(paySheet, 0, initPayId) === -1) {
+          paySheet.appendRow([
+            initPayId,
+            data.farmer_id,
+            farmerName,
+            paidVal,
+            data.date || new Date().toISOString().split('T')[0],
+            "Initial payment from " + farmerName + " on " + data.date,
+            timeOnly
+          ]);
+        }
       }
     } catch(e) {
       logErrorToSheets("Failed to write initial payment to Payments sheet: " + e.toString());
     }
   }
 
-  // Trigger WhatsApp Message
-  try {
-    sendWhatsAppReceipt(data);
-  } catch(e) {}
+  // Step 6: Mark Financial_Operations row COMPLETED
+  markFinancialOpCompleted(ss, opId);
+
+  // Step 7: Trigger WhatsApp Message only on fresh execution (never re-send during recovery)
+  if (!recovered && !hasStepCompleted(eventId, 'whatsapp_receipt')) {
+    try {
+      sendWhatsAppReceipt(data);
+    } catch(e) {}
+    markStepCompleted(eventId, 'whatsapp_receipt');
+  }
 
   return { 
-    success: true, 
+    success: true,
+    recovered: recovered,
     message: "Milk collection saved successfully",
     data: {
       entry_id: entryId,
@@ -1387,74 +2019,101 @@ function getCollectionEntries() {
   return { success: true, data: list };
 }
 
-function markFarmerPaid(entryId, amountCleared) {
-  // entryId here is kept for API compatibility, but we now match on farmer_id+date via entryId pattern
+function markFarmerPaid(entryId, amountCleared, paymentId, eventId) {
   var ss = SpreadsheetApp.openById(CONFIG.COLLECTION_DB_ID);
   var colSheet = ss.getSheetByName("Milk_Collections");
-  var colData = colSheet.getDataRange().getValues();
-  
-  for (var i = 1; i < colData.length; i++) {
-    // Match: col C is farmer_id. entryId could be farmer_id or legacy E-number.
-    // Try farmer_id match first (col C / index 2), or legacy entry check via passed entryId not found in col A.
-    var rowFarmerId = String(colData[i][2] || "");
-    var matchFound = (rowFarmerId === entryId) || (String(colData[i][0] || "") === entryId);
-    if (!matchFound) continue;
-    
-    var farmerId = colData[i][2];
-    var due = parseSafeFloat(colData[i][11]);
-    var currentPaid = parseSafeFloat(colData[i][10]);
-    if (due <= 0) continue; // already paid, check next row for same farmer
-    
-    var amtVal = amountCleared !== undefined && amountCleared !== null ? parseSafeFloat(amountCleared) : due;
-    if (amtVal > due) amtVal = due;
-    
-    var paid = currentPaid + amtVal;
-    var remainingDue = Math.max(0, due - amtVal);
-    var status = remainingDue <= 0 ? "Paid" : "Partial";
-    
-    colSheet.getRange(i + 1, 11).setValue(paid);
-    colSheet.getRange(i + 1, 12).setValue(remainingDue);
-    colSheet.getRange(i + 1, 13).setValue(status);
+  var opId = paymentId || (eventId ? (String(eventId) + ":markFarmerPaid") : ("FPAY-" + Date.now()));
+  var recovered = false;
 
-    // Sync payment update to daily spreadsheet (non-blocking)
+  // Step 1: Plan target state in co-located Financial_Operations BEFORE mutating Milk_Collections
+  var existingOp = findFinancialOp(ss, opId);
+  var plan = null;
+  if (existingOp && existingOp.details && existingOp.details.matched_entry_id) {
+    plan = existingOp.details;
+    recovered = true;
+  } else {
+    var colData = colSheet.getDataRange().getValues();
+    for (var i = 1; i < colData.length; i++) {
+      var rowFarmerId = String(colData[i][2] || "");
+      var matchFound = (rowFarmerId === entryId) || (String(colData[i][0] || "") === entryId);
+      if (!matchFound) continue;
+
+      var farmerId = String(colData[i][2]);
+      var due = parseSafeFloat(colData[i][11]);
+      var currentPaid = parseSafeFloat(colData[i][10]);
+      if (due <= 0) continue;
+
+      var amtVal = amountCleared !== undefined && amountCleared !== null ? parseSafeFloat(amountCleared) : due;
+      if (amtVal > due) amtVal = due;
+
+      var targetPaid = Math.round((currentPaid + amtVal) * 100) / 100;
+      var targetDue = Math.round(Math.max(0, due - amtVal) * 100) / 100;
+      var targetStatus = targetDue <= 0 ? "Paid" : "Partial";
+      var rawDate = colData[i][3];
+      var entryDate = rawDate instanceof Date
+        ? Utilities.formatDate(rawDate, Session.getScriptTimeZone(), "yyyy-MM-dd")
+        : String(rawDate || "").split('T')[0];
+
+      var farmerDueBefore = getFarmerCurrentDue(ss, farmerId);
+      var targetFarmerDue = Math.round(Math.max(0, farmerDueBefore - amtVal) * 100) / 100;
+
+      plan = {
+        matched_entry_id: String(colData[i][0]),
+        farmer_id: farmerId,
+        entry_date: entryDate,
+        amt_val: amtVal,
+        target_paid: targetPaid,
+        target_due: targetDue,
+        target_status: targetStatus,
+        target_farmer_due: targetFarmerDue
+      };
+
+      appendFinancialOp(ss, {
+        op_id: opId,
+        event_id: eventId || "",
+        op_type: "markFarmerPaid",
+        entity_id: farmerId,
+        amount: amtVal,
+        status: "PLANNED",
+        details: plan
+      });
+      break;
+    }
+  }
+
+  if (plan && plan.matched_entry_id) {
+    // Step 2: Apply idempotent target state to Milk_Collections (never relative +=/-=)
+    var rowIdx = findRowByColumnValue(colSheet, 0, plan.matched_entry_id);
+    if (rowIdx !== -1) {
+      colSheet.getRange(rowIdx + 1, 11).setValue(plan.target_paid);
+      colSheet.getRange(rowIdx + 1, 12).setValue(plan.target_due);
+      colSheet.getRange(rowIdx + 1, 13).setValue(plan.target_status);
+    }
+
+    // Step 3: Sync idempotent target state to daily spreadsheet
     try {
-      var entryDate = colData[i][3];
-      if (entryDate instanceof Date) {
-        entryDate = Utilities.formatDate(entryDate, Session.getScriptTimeZone(), "yyyy-MM-dd");
-      } else {
-        entryDate = String(entryDate || "").split('T')[0];
-      }
-      updateDailySpreadsheetRow(String(colData[i][0]), entryDate, {
-        paid_amount: paid,
-        due_amount: remainingDue,
-        status: status
+      updateDailySpreadsheetRow(plan.matched_entry_id, plan.entry_date, {
+        paid_amount: plan.target_paid,
+        due_amount: plan.target_due,
+        status: plan.target_status
       });
     } catch(dailyErr) {
       logErrorToSheets("Daily spreadsheet sync error (markFarmerPaid): " + dailyErr.toString());
     }
 
-    // Update farmer current_due and payment_status
-    var farmSheet = ss.getSheetByName("Farmers");
-    var farmData = farmSheet.getDataRange().getValues();
-    for (var j = 1; j < farmData.length; j++) {
-      if (farmData[j][0] === farmerId) {
-        var newDue = Math.max(0, parseSafeFloat(farmData[j][5]) - amtVal);
-        farmSheet.getRange(j + 1, 6).setValue(newDue);
-        farmSheet.getRange(j + 1, 8).setValue(newDue <= 0 ? "\u2705 Paid" : "\u23f3 Pending");
-        break;
-      }
-    }
+    // Step 4: Idempotent target-state update of Farmers.current_due (preserves opening balances)
+    setFarmerDueValue(ss, plan.farmer_id, plan.target_farmer_due);
 
-    // Also log payment to Payments sheet
+    // Step 5: Log payment to Payments sheet (idempotent by opId)
     try {
       var paySheet = ss.getSheetByName("Payments");
-      if (paySheet) {
-        var farmerName = getFarmerNameById(ss, farmerId);
+      if (paySheet && findRowByColumnValue(paySheet, 0, opId) === -1) {
+        var farmerName = getFarmerNameById(ss, plan.farmer_id);
         paySheet.appendRow([
-          "PAY-" + Date.now(),
-          farmerId,
+          opId,
+          plan.farmer_id,
           farmerName,
-          amtVal,
+          plan.amt_val,
           new Date().toISOString().split('T')[0],
           "Cleared due for farmer " + farmerName,
           Utilities.formatDate(new Date(), "Asia/Kolkata", "hh:mm a")
@@ -1463,16 +2122,26 @@ function markFarmerPaid(entryId, amountCleared) {
     } catch(e) {
       logErrorToSheets("Failed to write to Payments sheet: " + e.toString());
     }
-    
-    break;
+
+    // Step 6: Mark Financial_Operations row COMPLETED
+    markFinancialOpCompleted(ss, opId);
   }
-  return { success: true, message: "Cleared successfully" };
+
+  return { success: true, recovered: recovered, message: "Cleared successfully" };
 }
 
 // --- CUSTOMERS DB IMPLEMENTATION ---
 function addCustomer(data) {
   var ss = SpreadsheetApp.openById(CONFIG.CUSTOMER_DB_ID);
   var sheet = ss.getSheetByName("Customers");
+  if (data.customer_id && findRowByColumnValue(sheet, 0, data.customer_id) !== -1) {
+    return {
+      success: true,
+      recovered: true,
+      message: "Customer already exists",
+      data: { customer_id: data.customer_id }
+    };
+  }
   var rows = sheet.getDataRange().getValues();
   var maxId = 0;
   for (var i = 1; i < rows.length; i++) {
@@ -1496,6 +2165,32 @@ function addCustomer(data) {
     data.created_at || new Date().toISOString()
   ]);
   return { success: true, message: "Customer added", data: { customer_id: customerId } };
+}
+
+function updateCustomer(data) {
+  var ss = SpreadsheetApp.openById(CONFIG.CUSTOMER_DB_ID);
+  var sheet = ss.getSheetByName("Customers");
+  var customerId = data.customer_id;
+  var updates = data.data || data;
+  var rows = sheet.getDataRange().getValues();
+  for (var i = 1; i < rows.length; i++) {
+    if (String(rows[i][0]) === String(customerId)) {
+      if (updates.hasOwnProperty('shop_name') && updates.shop_name !== undefined) {
+        sheet.getRange(i + 1, 2).setValue(updates.shop_name);
+      }
+      if (updates.hasOwnProperty('owner_name') && updates.owner_name !== undefined) {
+        sheet.getRange(i + 1, 3).setValue(updates.owner_name);
+      }
+      if (updates.hasOwnProperty('mobile') && updates.mobile !== undefined) {
+        sheet.getRange(i + 1, 4).setValue(updates.mobile);
+      }
+      if (updates.hasOwnProperty('address') && updates.address !== undefined) {
+        sheet.getRange(i + 1, 5).setValue(updates.address);
+      }
+      return { success: true, message: "Customer updated", data: { customer_id: customerId } };
+    }
+  }
+  return { success: false, retryable: false, error: "Customer not found." };
 }
 
 function getCustomerList() {
@@ -1538,6 +2233,19 @@ function getProductList() {
 function addProduct(data) {
   var ss = SpreadsheetApp.openById(CONFIG.CUSTOMER_DB_ID);
   var sheet = ss.getSheetByName("Products");
+  if (data.product_id && findRowByColumnValue(sheet, 0, data.product_id) !== -1) {
+    return {
+      success: true,
+      recovered: true,
+      data: {
+        product_id: data.product_id,
+        product_name: data.product_name,
+        category: data.category,
+        unit_price: data.unit_price,
+        status: data.status || "Active"
+      }
+    };
+  }
   var rows = sheet.getDataRange().getValues();
   var productId = data.product_id || ("P" + String(rows.length).padStart(3, '0'));
 
@@ -1593,47 +2301,72 @@ function deleteProduct(productId) {
   return { success: true };
 }
 
-function addSale(data) {
+function addSale(data, eventId) {
   var ss = SpreadsheetApp.openById(CONFIG.CUSTOMER_DB_ID);
   var salesSheet = ss.getSheetByName("Sales");
   var billId = data.bill_id || ("B" + Date.now());
+  var opId = eventId ? (String(eventId) + ":addSale") : billId;
 
   var totalVal = parseSafeFloat(data.total_amount);
   var paidVal = parseSafeFloat(data.paid_amount);
   var dueVal = parseSafeFloat(data.due_amount);
 
   var status = dueVal <= 0 ? 'Paid' : (paidVal > 0 ? 'Partial' : 'Pending');
-
   var customerName = getCustomerNameById(ss, data.customer_id);
+  var recovered = false;
 
-  var rowData = [
-    billId,
-    data.customer_id,
-    customerName,
-    data.date,
-    totalVal,
-    paidVal,
-    dueVal,
-    status,
-    new Date().toISOString()
-  ];
-
-  salesSheet.appendRow(rowData);
-
-  // Consolidating all sales to Sales (Daily_ tab creation removed)
-
-  // Update customer current_due
-  var custSheet = ss.getSheetByName("Customers");
-  var custData = custSheet.getDataRange().getValues();
-  for (var i = 1; i < custData.length; i++) {
-    if (custData[i][0] === data.customer_id) {
-      var currentDue = parseSafeFloat(custData[i][5]) + dueVal;
-      custSheet.getRange(i + 1, 6).setValue(currentDue);
-      break;
-    }
+  // Step 1: Plan target_customer_due in Financial_Operations BEFORE mutating Sales or Customers (preserves opening balances)
+  var existingOp = findFinancialOp(ss, opId);
+  var targetCustomerDue;
+  if (existingOp && existingOp.details && existingOp.details.target_customer_due !== undefined) {
+    targetCustomerDue = existingOp.details.target_customer_due;
+    recovered = true;
+  } else {
+    var custDueBefore = getCustomerCurrentDue(ss, data.customer_id);
+    targetCustomerDue = Math.round(Math.max(0, custDueBefore + dueVal) * 100) / 100;
+    appendFinancialOp(ss, {
+      op_id: opId,
+      event_id: eventId || "",
+      op_type: "addSale",
+      entity_id: data.customer_id,
+      amount: totalVal,
+      status: "PLANNED",
+      details: {
+        bill_id: billId,
+        due_amount: dueVal,
+        paid_amount: paidVal,
+        target_customer_due: targetCustomerDue
+      }
+    });
   }
+
+  // Step 2: Append Sales row (idempotent by bill_id in Sales)
+  if (data.bill_id && findRowByColumnValue(salesSheet, 0, data.bill_id) !== -1) {
+    recovered = true;
+  } else {
+    var rowData = [
+      billId,
+      data.customer_id,
+      customerName,
+      data.date,
+      totalVal,
+      paidVal,
+      dueVal,
+      status,
+      new Date().toISOString()
+    ];
+    salesSheet.appendRow(rowData);
+  }
+
+  // Step 3: Idempotent target-state balance write (preserves opening balances & manual adjustments)
+  setCustomerDueValue(ss, data.customer_id, targetCustomerDue);
+
+  // Step 4: Mark Financial_Operations row COMPLETED
+  markFinancialOpCompleted(ss, opId);
+
   return { 
-    success: true, 
+    success: true,
+    recovered: recovered,
     data: {
       bill_id: billId,
       customer_id: data.customer_id,
@@ -1649,68 +2382,159 @@ function addSale(data) {
   };
 }
 
-function recordPayment(customerId, amount, paymentId) {
+function recordPayment(customerId, amount, paymentId, eventId) {
   var ss = SpreadsheetApp.openById(CONFIG.CUSTOMER_DB_ID);
-  var custSheet = ss.getSheetByName("Customers");
-  var custData = custSheet.getDataRange().getValues();
+  var salesSheet = ss.getSheetByName("Sales");
+  var paySheet = ss.getSheetByName("Payments");
   var amtVal = parseSafeFloat(amount);
+  var opId = paymentId || (eventId ? (String(eventId) + ":recordPayment") : ("PAY" + Date.now()));
+  var recovered = false;
 
-  for (var i = 1; i < custData.length; i++) {
-    if (custData[i][0] === customerId) {
-      var currentDue = Math.max(0, parseSafeFloat(custData[i][5]) - amtVal);
-      custSheet.getRange(i + 1, 6).setValue(currentDue);
-      
-      // Log payment history
-      var paySheet = ss.getSheetByName("Payments");
-      var customerName = getCustomerNameById(ss, customerId);
-      paySheet.appendRow([
-        paymentId || ("PAY" + Date.now()),
-        customerId,
-        customerName,
-        amtVal,
-        new Date().toISOString().split('T')[0],
-        new Date().toISOString()
-      ]);
-      break;
-    }
-  }
-
-  // FIFO allocation to Sales sheet
-  try {
-    var salesSheet = ss.getSheetByName("Sales");
+  // Step 1: Plan FIFO target states & target_customer_due in Financial_Operations BEFORE mutating Sales or Customers
+  var existingOp = findFinancialOp(ss, opId);
+  var allocations = [];
+  var targetCustomerDue;
+  if (existingOp && existingOp.details && Array.isArray(existingOp.details.allocations)) {
+    allocations = existingOp.details.allocations;
+    targetCustomerDue = existingOp.details.target_customer_due !== undefined
+      ? existingOp.details.target_customer_due
+      : Math.round(Math.max(0, getCustomerCurrentDue(ss, customerId) - amtVal) * 100) / 100;
+    recovered = true;
+  } else {
+    var custDueBefore = getCustomerCurrentDue(ss, customerId);
+    targetCustomerDue = Math.round(Math.max(0, custDueBefore - amtVal) * 100) / 100;
     var salesData = salesSheet.getDataRange().getValues();
     var remainingPayment = amtVal;
-
     for (var j = 1; j < salesData.length; j++) {
       if (remainingPayment <= 0) break;
-      
       var rowCustomerId = String(salesData[j][1]);
       var rowStatus = String(salesData[j][7]);
-      
       if (rowCustomerId === customerId && rowStatus !== "Paid") {
-        var rowTotal = parseSafeFloat(salesData[j][4]);
         var rowPaid = parseSafeFloat(salesData[j][5]);
         var rowDue = parseSafeFloat(salesData[j][6]);
-
         if (rowDue <= 0) continue;
 
         var paymentApplied = Math.min(rowDue, remainingPayment);
-        var newPaid = rowPaid + paymentApplied;
-        var newDue = Math.max(0, rowDue - paymentApplied);
+        var newPaid = Math.round((rowPaid + paymentApplied) * 100) / 100;
+        var newDue = Math.round(Math.max(0, rowDue - paymentApplied) * 100) / 100;
         var newStatus = newDue <= 0 ? "Paid" : "Partial";
 
-        salesSheet.getRange(j + 1, 6).setValue(newPaid);   // paid_amount (Col F)
-        salesSheet.getRange(j + 1, 7).setValue(newDue);    // due_amount (Col G)
-        salesSheet.getRange(j + 1, 8).setValue(newStatus);   // status (Col H)
-
-        remainingPayment -= paymentApplied;
+        allocations.push({
+          bill_id: String(salesData[j][0]),
+          applied: paymentApplied,
+          target_paid: newPaid,
+          target_due: newDue,
+          target_status: newStatus
+        });
+        remainingPayment = Math.round((remainingPayment - paymentApplied) * 100) / 100;
       }
     }
-  } catch(salesErr) {
-    logErrorToSheets("Error in recordPayment FIFO allocation: " + salesErr.toString());
+
+    appendFinancialOp(ss, {
+      op_id: opId,
+      event_id: eventId || "",
+      op_type: "recordPayment",
+      entity_id: customerId,
+      amount: amtVal,
+      status: "PLANNED",
+      details: { allocations: allocations, target_customer_due: targetCustomerDue }
+    });
   }
 
-  return { success: true };
+  // Step 2: Apply idempotent target states to Sales rows
+  for (var k = 0; k < allocations.length; k++) {
+    var alloc = allocations[k];
+    var saleRowIdx = findRowByColumnValue(salesSheet, 0, alloc.bill_id);
+    if (saleRowIdx !== -1) {
+      salesSheet.getRange(saleRowIdx + 1, 6).setValue(alloc.target_paid);
+      salesSheet.getRange(saleRowIdx + 1, 7).setValue(alloc.target_due);
+      salesSheet.getRange(saleRowIdx + 1, 8).setValue(alloc.target_status);
+    }
+  }
+
+  // Step 3: Append payment history row (idempotent by opId)
+  if (paySheet && findRowByColumnValue(paySheet, 0, opId) === -1) {
+    var customerName = getCustomerNameById(ss, customerId);
+    paySheet.appendRow([
+      opId,
+      customerId,
+      customerName,
+      amtVal,
+      new Date().toISOString().split('T')[0],
+      new Date().toISOString()
+    ]);
+  }
+
+  // Step 4: Idempotent target-state update of Customers.current_due (preserves opening balances)
+  setCustomerDueValue(ss, customerId, targetCustomerDue);
+
+  // Step 5: Mark Financial_Operations row COMPLETED
+  markFinancialOpCompleted(ss, opId);
+
+  return {
+    success: true,
+    recovered: recovered,
+    data: { payment_id: opId, customer_id: customerId }
+  };
+}
+
+function recordRefund(data, eventId) {
+  var ss = SpreadsheetApp.openById(CONFIG.CUSTOMER_DB_ID);
+  createSheetIfMissing(ss, "Refunds", [
+    "refund_id",
+    "payment_id",
+    "customer_id",
+    "amount",
+    "refund_method",
+    "external_reference",
+    "status",
+    "confirmed_at",
+    "notes"
+  ]);
+  var refundSheet = ss.getSheetByName("Refunds");
+  var refundId = data.refund_id || data.event_id || ("REF-" + Date.now());
+  var opId = data.refund_id || (eventId ? (String(eventId) + ":recordRefund") : refundId);
+  var amtVal = parseSafeFloat(data.amount);
+  var recovered = false;
+
+  if (findRowByColumnValue(refundSheet, 0, refundId) !== -1) {
+    recovered = true;
+  } else {
+    refundSheet.appendRow([
+      refundId,
+      data.payment_id || "",
+      data.customer_id || "",
+      amtVal,
+      data.refund_method || "",
+      data.external_reference || "",
+      data.status || "Refunded",
+      data.confirmed_at || new Date().toISOString(),
+      data.notes || ""
+    ]);
+  }
+
+  appendFinancialOp(ss, {
+    op_id: opId,
+    event_id: eventId || "",
+    op_type: "recordRefund",
+    entity_id: data.customer_id || "",
+    amount: amtVal,
+    status: "COMPLETED",
+    details: { refund_id: refundId, payment_id: data.payment_id || "" }
+  });
+  markFinancialOpCompleted(ss, opId);
+
+  return {
+    success: true,
+    recovered: recovered,
+    message: recovered ? "Refund already recorded" : "Refund recorded successfully",
+    data: {
+      refund_id: refundId,
+      payment_id: data.payment_id || "",
+      customer_id: data.customer_id || "",
+      amount: amtVal
+    }
+  };
 }
 
 function getSalesHistory() {
@@ -1776,7 +2600,15 @@ function formatSheetDate(dateStr) {
 function addExpense(data) {
   var ss = SpreadsheetApp.openById(CONFIG.EXPENSE_DB_ID);
   var mainSheet = ss.getSheetByName("Expenses");
-  var expId = "EXP" + Date.now();
+  var expId = data.expense_id || ("EXP" + Date.now());
+  if (data.expense_id && findRowByColumnValue(mainSheet, 0, expId) !== -1) {
+    return {
+      success: true,
+      recovered: true,
+      message: "Expense already recorded",
+      data: { expense_id: expId }
+    };
+  }
   var timestamp = new Date().toISOString();
   var amtVal = parseSafeFloat(data.amount);
 
