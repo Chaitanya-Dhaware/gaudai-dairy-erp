@@ -541,4 +541,41 @@ describe('Firestore Security Rules Hotfix', () => {
       }));
     });
   });
+
+  // ─── 6. OUTBOX EVENTS & WHATSAPP MESSAGES (Server-Only) ─────────
+  describe('Outbox Events & WhatsApp Messages (Server-Only)', () => {
+    it('denies all client reads and writes on outbox_events and whatsapp_messages for all roles', async () => {
+      await testEnv.withSecurityRulesDisabled(async (context) => {
+        const adminDb = context.firestore();
+        await setDoc(doc(adminDb, 'users', 'super_uid'), { uid: 'super_uid', role: 'superadmin', active: true });
+        await setDoc(doc(adminDb, 'users', 'admin_uid'), { uid: 'admin_uid', role: 'admin', active: true });
+        await setDoc(doc(adminDb, 'users', 'staff_uid'), { uid: 'staff_uid', role: 'staff', active: true });
+        await setDoc(doc(adminDb, 'users', 'acc_uid'), { uid: 'acc_uid', role: 'accountant', active: true });
+        await setDoc(doc(adminDb, 'outbox_events', 'EVT-000001'), { event_id: 'EVT-000001', status: 'pending' });
+        await setDoc(doc(adminDb, 'whatsapp_messages', 'wamid.1'), { outbox_event_id: 'EVT-000001' });
+      });
+
+      const contexts = [
+        testEnv.unauthenticatedContext().firestore(),
+        testEnv.authenticatedContext('staff_uid', { email: 's@gaudai.com' }).firestore(),
+        testEnv.authenticatedContext('acc_uid', { email: 'a@gaudai.com' }).firestore(),
+        testEnv.authenticatedContext('admin_uid', { email: 'ad@gaudai.com' }).firestore(),
+        testEnv.authenticatedContext('super_uid', { email: 'sa@gaudai.com' }).firestore()
+      ];
+
+      for (const dbCtx of contexts) {
+        await assertFails(getDoc(doc(dbCtx, 'outbox_events', 'EVT-000001')));
+        await assertFails(getDocs(collection(dbCtx, 'outbox_events')));
+        await assertFails(setDoc(doc(dbCtx, 'outbox_events', 'EVT-NEW'), { status: 'pending' }));
+        await assertFails(updateDoc(doc(dbCtx, 'outbox_events', 'EVT-000001'), { status: 'processed' }));
+        await assertFails(deleteDoc(doc(dbCtx, 'outbox_events', 'EVT-000001')));
+
+        await assertFails(getDoc(doc(dbCtx, 'whatsapp_messages', 'wamid.1')));
+        await assertFails(getDocs(collection(dbCtx, 'whatsapp_messages')));
+        await assertFails(setDoc(doc(dbCtx, 'whatsapp_messages', 'wamid.2'), { status: 'sent' }));
+        await assertFails(updateDoc(doc(dbCtx, 'whatsapp_messages', 'wamid.1'), { status: 'read' }));
+        await assertFails(deleteDoc(doc(dbCtx, 'whatsapp_messages', 'wamid.1')));
+      }
+    });
+  });
 });

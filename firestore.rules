@@ -144,5 +144,14 @@ service cloud.firestore {
       allow create, update: if isStaff() || isAccountant();
       allow delete: if isAdmin();
     }
+
+    // ─── OUTBOX EVENTS & WHATSAPP MESSAGES (Server-Only) ──────────
+    match /outbox_events/{eventId} {
+      allow read, write: if false;
+    }
+
+    match /whatsapp_messages/{messageId} {
+      allow read, write: if false;
+    }
   }
 }

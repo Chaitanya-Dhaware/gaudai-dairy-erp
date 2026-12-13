@@ -109,6 +109,14 @@
       ]
     },
     {
+      "collectionGroup": "outbox_events",
+      "queryScope": "COLLECTION",
+      "fields": [
+        { "fieldPath": "status", "order": "ASCENDING" },
+        { "fieldPath": "lease.locked_until", "order": "ASCENDING" }
+      ]
+    },
+    {
       "collectionGroup": "payment_allocations",
       "queryScope": "COLLECTION",
       "fields": [
