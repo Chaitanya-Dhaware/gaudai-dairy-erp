@@ -1,9 +1,12 @@
-import { defineConfig } from 'vite'
+import { defineConfig, configDefaults } from 'vitest/config'
 import react from '@vitejs/plugin-react'
 
 // https://vite.dev/config/
 export default defineConfig({
   plugins: [react()],
+  test: {
+    exclude: [...configDefaults.exclude, '**/gaudai-dairy-erp/**']
+  },
   build: {
     // Target modern browsers for smaller output
     target: 'es2020',
