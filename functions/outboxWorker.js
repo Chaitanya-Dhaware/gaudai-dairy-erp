@@ -19,6 +19,7 @@ export async function processSingleOutboxEvent(
     now = new Date(),
     appsScriptUrl = process.env.APPS_SCRIPT_URL,
     appsScriptSecret = process.env.APPS_SCRIPT_SECRET,
+    sheetsTimeoutMs = null,
     sheetsDispatcher = dispatchToGoogleSheets,
     ignoreRetrySchedule = false,
     resumeDeferred = false,
@@ -51,7 +52,8 @@ export async function processSingleOutboxEvent(
     const nextSheetsAttempts = (Number(sheetsTarget.attempts) || 0) + 1;
     const sheetsRes = await sheetsDispatcher(event, {
       appsScriptUrl,
-      appsScriptSecret
+      appsScriptSecret,
+      ...(typeof sheetsTimeoutMs === 'number' && sheetsTimeoutMs > 0 ? { timeoutMs: sheetsTimeoutMs } : {})
     });
 
     if (sheetsRes.ok) {

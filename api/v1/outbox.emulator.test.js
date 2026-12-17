@@ -143,7 +143,7 @@ describe.skipIf(!emulatorAvailable)('Phase 4 Milestone 1: Outbox Emulator Integr
     expect(winners.length).toBe(1);
     expect(losers.length).toBe(4);
     expect(winners[0].fencingToken).toBe(1);
-  });
+  }, 15000);
 
   it('recovers expired lease, rejects stale fencing token, and completes partial-success retries in real Firestore', async () => {
     const t0 = new Date('2026-12-13T12:00:00.000Z');

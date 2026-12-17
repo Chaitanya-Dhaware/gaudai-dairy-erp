@@ -8,6 +8,9 @@
     },
     "api/users.js": {
       "maxDuration": 30
+    },
+    "api/v1/internal/outbox-sweep.js": {
+      "maxDuration": 35
     }
   },
   "rewrites": [
